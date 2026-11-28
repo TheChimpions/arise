@@ -341,6 +341,7 @@ move that is possible from there.
 
 - which key file `identity.json` points at, its pubkey, and whether the vote account
   votes through it, which is what tells the voting node from a spare
+- the version the running Jito or Agave validator reports of itself (a Hexis host is named by its release)
 - whether the node is caught up or how many slots behind, and how long the service has run
 - the vote account: voting or delinquent, slots since its last vote, active stake
 - time to this identity's next leader slot and how many are left this epoch
@@ -368,7 +369,8 @@ your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hex
 one run (`--restart`, `--dry-run`, `--confirm-format`, the restart window). Add those back
 yourself. A release picked from the list and a commission typed at the prompt are
 recorded as if they had been flags. A host set up before this has no such file until
-`arise.sh` runs on it again. The validator user owns the file, so `system.sh` takes only
+`arise.sh` runs on it again; until then the printed command carries the vote account and
+the network read from `validator.sh`, and placeholders for the rest. The validator user owns the file, so `system.sh` takes only
 lines that are a plain flag and value, and prints the command without running it.
 
 **Host checks.** The report also looks at a few things that are wrong whatever client

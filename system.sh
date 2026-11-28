@@ -151,7 +151,9 @@ set_host_args() {
   if [[ -n "${ARISE_RECORDED:-}" ]]; then
     ARISE_HINT="./arise.sh ${HOST_ARGS} --identity <staked_identity.json> ${ARISE_RECORDED} --restart"
   else
-    ARISE_HINT="./arise.sh ${HOST_ARGS} --identity <staked_identity.json> --vote-account <pubkey> --network <net> --client <jito|agave> --client-version <tag> --restart"
+    # Nothing recorded: the vote account and the cluster are in validator.sh,
+    # and are filled in when they were read from it
+    ARISE_HINT="./arise.sh ${HOST_ARGS} --identity <staked_identity.json> --vote-account ${VOTE_PUBKEY:-<pubkey>} --network ${HOST_NETWORK:-<net>} --client <jito|agave> --client-version <tag> --restart"
   fi
   return 0
 }
@@ -226,6 +228,12 @@ FACTS=""
 CLUSTER_GENESIS=$(fd_vsh_flag "$VSH" "--expected-genesis-hash")
 NOT_MAINNET=false
 [[ -n "$CLUSTER_GENESIS" && "$CLUSTER_GENESIS" != "$MAINNET_GENESIS_HASH" ]] && NOT_MAINNET=true
+# The cluster as arise.sh's --network names it, when the genesis hash is one of its two
+HOST_NETWORK=""
+case "$CLUSTER_GENESIS" in
+  "$MAINNET_GENESIS_HASH") HOST_NETWORK="mainnet" ;;
+  "$TESTNET_GENESIS_HASH") HOST_NETWORK="testnet" ;;
+esac
 
 if [[ -z "$STATE" ]]; then
   SOURCE=$(fd_detect_source "$VSH")
@@ -245,6 +253,7 @@ echo \"chk_groups=\$(id -nG 2>/dev/null)\"
 echo \"chk_sudo=\$(sudo -k -n true 2>/dev/null && echo nopass || echo no)\"
 echo \"chk_ufw=\$(grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf && echo active || echo inactive)\"
 echo \"chk_keys=\$(find /home/${SOL_USER} -maxdepth 1 -type f -name '*.json' -perm /077 2>/dev/null | tr '\\n' ' ')\"
+echo \"agave_version=\$(exe=\$(readlink /proc/\$(systemctl show -p MainPID --value ${AGAVE_SERVICE} 2>/dev/null)/exe 2>/dev/null); [ -x \"\$exe\" ] && \"\$exe\" --version 2>/dev/null | head -1)\"
 echo \"agave_since=\$(t=\$(systemctl show -p ActiveEnterTimestamp --value ${AGAVE_SERVICE} 2>/dev/null); [ -n \"\$t\" ] && echo \$(( \$(date +%s) - \$(date -d \"\$t\" +%s) )))\"
 echo \"fd_since=\$(t=\$(systemctl show -p ActiveEnterTimestamp --value firedancer 2>/dev/null); [ -n \"\$t\" ] && echo \$(( \$(date +%s) - \$(date -d \"\$t\" +%s) )))\"
 echo \"disk_ledger=\$(df -Ph ${LEDGER_PATH:-/nonexistent} 2>/dev/null | awk 'NR==2 { print \$5 \" \" \$4 }')\"
@@ -285,7 +294,14 @@ if [[ -n "$FACTS" ]]; then
     [[ "$VOTE_PUBKEY" =~ $RE_PUBKEY ]] || VOTE_PUBKEY=""
   fi
   HEALTH=$(probe "$(host_health_cmd "$RPC_PORT" "$ID_PUBKEY" "$VOTE_PUBKEY")")
+  set_host_args
 fi
+# The version the running Agave-family validator reports of itself: asked of
+# the binary the unit's process is executing, so it is what runs, not what is
+# installed. Empty when the unit is not running or the answer is not a version.
+AGAVE_VERSION=""
+RE_VERSION_LINE='^[a-z-]+ ([0-9]+\.[0-9]+\.[0-9]+)( |$)'
+[[ "$(fact agave_version)" =~ $RE_VERSION_LINE ]] && AGAVE_VERSION="${BASH_REMATCH[1]}"
 # health <key> — a number or a plain word from the health answer, or nothing
 health() { local v; v=$(sed -n "s/^$1=//p" <<<"$HEALTH" | head -1); [[ "$v" =~ ^[a-z0-9]{1,20}$ ]] && printf '%s' "$v"; return 0; }
 # num_fact <key> — a fact that must be a number, or nothing
@@ -602,7 +618,10 @@ if [[ "$STATE" == "firedancer" ]]; then
   echo "  Runs:            ${FD_FLAVOR_LABEL}"
   echo "  Agave:           ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}, ${AGAVE_SERVICE}.service $(fact agave_active) (kept for going back)"
 else
-  echo "  Runs:            ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}, ${AGAVE_SERVICE}.service $(fact agave_active)"
+  # A Hexis host is named by its release; any other by the version that is running
+  RUNS_VERSION=""
+  [[ -z "$HEXIS_DIR" && -n "$AGAVE_VERSION" ]] && RUNS_VERSION=" ${AGAVE_VERSION}"
+  echo "  Runs:            ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}${RUNS_VERSION}, ${AGAVE_SERVICE}.service $(fact agave_active)"
 fi
 echo "  Firedancer:      $(describe_fd)"
 echo "  Newest releases: Hexis Agave ${NEW_AGAVE:-unknown}   Firedancer ${NEW_FD:-unknown}"
@@ -610,9 +629,28 @@ report_health
 report_host
 echo ""
 
+# The arise.sh command for what the goals above do not cover. It applies on
+# any cluster, so it is shown on a testnet host too.
+report_arise_hint() {
+  if [[ -n "$ARISE_RECORDED" ]]; then
+    echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with the"
+    echo "  flags of its last run here${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})} and --client / --client-version changed:"
+    echo "    ${ARISE_HINT}"
+    echo "  Credentials and local files (--hexis-binary, --fd-binary, ...) are not recorded: add back any you used."
+  else
+    echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with"
+    echo "  the flags this host was set up with:"
+    echo "    ${ARISE_HINT}"
+    echo "  (arise.sh records them on the host from its next run on, and they are then shown here.)"
+  fi
+  return 0
+}
+
 if [[ -z "$GOAL" ]] && $NOT_MAINNET; then
   route upgrade
   echo "  From here:       nothing — ${NOTE}"
+  echo ""
+  report_arise_hint
   echo ""
   exit 0
 fi
@@ -631,17 +669,7 @@ if [[ -z "$GOAL" ]]; then
   echo ""
   echo "  Run one of them:  $0 <goal> ${HOST_ARGS}"
   echo ""
-  if [[ -n "$ARISE_RECORDED" ]]; then
-    echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with the"
-    echo "  flags of its last run here${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})} and --client / --client-version changed:"
-    echo "    ${ARISE_HINT}"
-    echo "  Credentials and local files (--hexis-binary, --fd-binary, ...) are not recorded: add back any you used."
-  else
-    echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with"
-    echo "  the flags this host was set up with:"
-    echo "    ${ARISE_HINT}"
-    echo "  (arise.sh records them on the host from its next run on, and they are then shown here.)"
-  fi
+  report_arise_hint
   if [[ "$STATE" == "firedancer" ]]; then
     echo "  Here that installs the client beside Firedancer; 'agave' above then switches to it."
   fi

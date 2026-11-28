@@ -3026,6 +3026,30 @@ STUB
   assert_not_contains "$out" "id\`"
   it "while the plain ones beside them still are"
   assert_contains "$out" "Vote account:    voting ($HC_VOTE)"
+
+  hl_host 'rpc=up\nbehind=0' '\nagave_version=agave-validator 4.4.1 (src:1a2b3c4d; feat:123456, client:JitoLabs)' > "$WORK/hl-ver.responses"
+  out=$(STUB_RESPONSES="$WORK/hl-ver.responses" system "${hl[@]}")
+  it "system.sh shows the version the running validator reports"
+  assert_contains "$out" "Runs:            Jito 4.4.1, sol.service active"
+  it "with nothing recorded, the arise.sh command still carries the vote account from validator.sh"
+  assert_contains "$out" "--identity <staked_identity.json> --vote-account $HC_VOTE --network <net> --client <jito|agave>"
+
+  hl_host 'rpc=up\nbehind=0' '\nagave_version=agave-validator $(reboot) 4.4.1' > "$WORK/hl-badver.responses"
+  out=$(STUB_RESPONSES="$WORK/hl-badver.responses" system "${hl[@]}")
+  it "a version answer that is not a version is not shown"
+  assert_contains "$out" "Runs:            Jito, sol.service active"
+
+  for net in "mainnet|5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d" "testnet|4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"; do
+    hl_host 'rpc=up\nbehind=0' '' | sed "s|    --rpc-port 8899|    --expected-genesis-hash ${net#*|} \\\\\\\\\\\\\\\\\\\\n    --rpc-port 8899|" > "$WORK/hl-net.responses"
+    out=$(STUB_RESPONSES="$WORK/hl-net.responses" system "${hl[@]}")
+    it "the arise.sh command names ${net%%|*} when validator.sh has its genesis hash"
+    assert_contains "$out" "--vote-account $HC_VOTE --network ${net%%|*} --client <jito|agave>"
+  done
+
+  hl_host 'rpc=up\nbehind=0' '' | sed "s|    --vote-account $HC_VOTE |    --vote-account /home/sol/vote.json |" > "$WORK/hl-novote.responses"
+  out=$(STUB_RESPONSES="$WORK/hl-novote.responses" system "${hl[@]}")
+  it "a vote account that could not be read stays a placeholder"
+  assert_contains "$out" "--vote-account <pubkey> --network <net>"
 fi
 
 if should_run "flags"; then

@@ -640,6 +640,7 @@ EOF
 
 # The Hexis builds, Agave and Firedancer alike, exist for mainnet only.
 MAINNET_GENESIS_HASH="5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+TESTNET_GENESIS_HASH="4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"
 
 # perch reads what Firedancer says about itself — voting, replay, turbine, tile
 # heartbeats, how full the accounts index is — from Firedancer's metrics port,
