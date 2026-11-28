@@ -66,6 +66,105 @@ remote_init() {
 # that question is not trusted: a key is only added when it has the fingerprint.
 # Returns 1, having connected to nothing else, when no key matches.
 # KNOWN_HOSTS_FILE names a file other than ~/.ssh/known_hosts.
+# resolve_host_alias — let --host name an entry in the operator's SSH config.
+#
+# When SSH_HOST is a Host alias there (ssh -G gives it a different HostName),
+# SSH_HOST becomes that address and HOST_ALIAS keeps the name that was typed.
+# With no --ssh-key, the alias's first IdentityFile that exists is used and
+# KEY_FROM_CONFIG is set. The alias's User is not taken: these scripts log in
+# as the validator user and the admin user, whatever the config says.
+#
+# An alias with its own Port, ProxyJump or ProxyCommand is left as it is, so
+# ssh keeps applying those settings; only its key is taken.
+# An IP address, or a name the config says nothing about, is left alone.
+HOST_ALIAS=""
+KEY_FROM_CONFIG=false
+RE_HOST_ALIAS='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+resolve_host_alias() {
+  local given="${SSH_HOST##*@}" conf name port via key through=false
+  HOST_ALIAS=""; KEY_FROM_CONFIG=false
+  # Looked up only when it could be an alias; anything else is for the caller's own check
+  [[ "$given" =~ $RE_HOST_ALIAS ]] || return 0
+  [[ "$given" =~ ^[0-9.]+$ ]] && return 0
+  conf=$(ssh -G "$given" 2>/dev/null) || return 0
+  name=$(awk '$1 == "hostname" { print $2; exit }' <<<"$conf")
+  [[ -z "$name" || "$name" == "$given" ]] && return 0
+  port=$(awk '$1 == "port" { print $2; exit }' <<<"$conf")
+  via=$(awk '($1 == "proxyjump" || $1 == "proxycommand") && $2 != "none" { print $1; exit }' <<<"$conf")
+  HOST_ALIAS="$given"
+  if [[ "${port:-22}" != "22" || -n "$via" ]]; then
+    through=true
+  else
+    SSH_HOST="$name"
+  fi
+  if [[ -z "${SSH_KEY:-}" ]]; then
+    while IFS= read -r key; do
+      # ssh -G prints the path as the config has it
+      case "$key" in \~/*) key="${HOME}/${key#\~/}" ;; esac
+      if [[ -f "$key" ]]; then SSH_KEY="$key"; KEY_FROM_CONFIG=true; break; fi
+    done < <(awk '$1 == "identityfile" { print $2 }' <<<"$conf")
+  fi
+  if $through; then
+    log_info "${given} is in your SSH config with its own port or proxy: connecting through that entry"
+  else
+    log_info "${given} is ${name} in your SSH config"
+  fi
+  $KEY_FROM_CONFIG && log_info "Using its key: ${SSH_KEY}"
+  return 0
+}
+
+# ssh_explain_failure <ssh's error output> <user@host> — say in plain words why
+# a connection failed, and what to do about it. One or more lines on stdout.
+ssh_explain_failure() {
+  local err="$1" dest="$2" host="${2#*@}" user="${2%%@*}" pub
+  case "$err" in
+    *"REMOTE HOST IDENTIFICATION HAS CHANGED"*|*"Host key verification failed"*)
+      echo "the host key of ${host} is not the one in known_hosts. If the server was reinstalled, remove the old key with: ssh-keygen -R ${host}"
+      echo "If it was not, something sits between you and the server: do not connect." ;;
+    *"Could not resolve hostname"*)
+      echo "the name ${host} does not resolve: check the spelling, or use the IP address" ;;
+    *"Connection timed out"*|*"Operation timed out"*)
+      echo "no answer from ${host} within 10 seconds: the server is down, the address is wrong, or a firewall drops SSH from here" ;;
+    *"Connection refused"*)
+      echo "${host} answers, but nothing accepts SSH on port 22: sshd is not running, or it listens on another port" ;;
+    *"No route to host"*|*"Network is unreachable"*)
+      echo "there is no network path to ${host} from this machine: check your own connection or VPN" ;;
+    *"Too many authentication failures"*)
+      echo "the server cut the login off after too many keys were offered: close other SSH sessions to it and try again" ;;
+    *"Permission denied"*)
+      echo "${host} refused this key for '${user}': that user does not exist there, or the key is not in its authorized_keys"
+      if [[ -n "${SSH_KEY:-}" && -f "$SSH_KEY" ]] && ! ssh-keygen -y -P '' -f "$SSH_KEY" >/dev/null 2>&1; then
+        pub=$(cut -d' ' -f2 "${SSH_KEY}.pub" 2>/dev/null || true)
+        if [[ -z "$pub" ]] || ! ssh-add -L 2>/dev/null | grep -qF "$pub"; then
+          echo "${SSH_KEY} also has a passphrase and is not loaded in your ssh-agent. These scripts cannot ask for it: run ssh-add ${SSH_KEY}"
+        fi
+      fi ;;
+    *"Connection closed"*|*"Connection reset"*|*"kex_exchange_identification"*)
+      echo "${host} closed the connection before login: fail2ban may have banned this address, or sshd is restarting" ;;
+    "")
+      echo "ssh gave no reason" ;;
+    *)
+      echo "ssh said: $(tail -n 1 <<<"$err" | tr -cd '[:print:]' | cut -c1-200)" ;;
+  esac
+}
+
+# ssh_failure_reason <user@host> — try the connection once more, keeping what
+# ssh says, and explain it. Says nothing if the connection now works.
+ssh_failure_reason() {
+  local err
+  if err=$(ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$1" true 2>&1 </dev/null); then return 0; fi
+  ssh_explain_failure "$err" "$1"
+}
+
+# log_ssh_failure <log function> <user@host> — the reason, through log_error or log_warn
+log_ssh_failure() {
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && "$1" "  Why: ${line}"
+  done < <(ssh_failure_reason "$2")
+  return 0
+}
+
 # Returns 0 if <host> already has a key in known_hosts
 host_key_known() {
   local file="${KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}"

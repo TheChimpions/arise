@@ -332,6 +332,21 @@ goal it only reports, and changes nothing:
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
 
+**Hosts from your SSH config.** `--host` also takes a `Host` alias from `~/.ssh/config`,
+in all four scripts. The address comes from the alias's `HostName`, and with no
+`--ssh-key` the key is its first `IdentityFile` that exists:
+
+```bash
+./system.sh --host chimp_main
+./system.sh upgrade --host chimp_main
+```
+
+The commands `system.sh` prints then use the alias too. The alias's `User` is not used:
+the scripts log in as the validator user and the admin user whatever the config says, so
+`--admin-user` is still yours to pass. An alias with its own `Port`, `ProxyJump` or
+`ProxyCommand` is connected to through the alias itself, so ssh keeps applying them;
+such an alias needs a name without an underscore.
+
 It shows the client and release the host runs, whether Firedancer is installed, staged
 or running, the newest Hexis Agave and Firedancer releases, and the command for each
 move that is possible from there.
@@ -484,7 +499,7 @@ Hexis and run on mainnet only. Vanilla Firedancer needs neither, only a binary y
 
 **"Could not auto-detect Jito region"** — the script will warn and continue. Open `~/validator.sh` on the server and replace the `<FILL_IN_...>` placeholders with values from https://jito.network/docs or pass `--jito-region` on the next run.
 
-**"Cannot SSH to monarch@..."** — the admin user does not exist yet. Pass `--root-user root` on a fresh server, or `--root-user sol` on a server set up by an older version.
+**"Cannot SSH to ..."** — the line under it starting `Why:` says what ssh reported: no answer, a refused connection, a key the server did not accept, a key with a passphrase that is not in your agent (the scripts cannot prompt: `ssh-add <key>`), a host key that changed, or a name that does not resolve. When the admin user is the one refused on a fresh server, it does not exist yet: pass `--root-user root`, or `--root-user sol` on a server set up by an older version.
 
 **"effective sshd config is missing ..."** — another file in `/etc/ssh/sshd_config.d/` that sorts before `00-arise.conf`, or a `Match` block, overrides the hardening. The change was rolled back; remove the conflicting setting and rerun.
 

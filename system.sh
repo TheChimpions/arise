@@ -53,6 +53,7 @@ PASS=()
 usage() {
   cat <<EOF
 Usage: $0 [goal] --host <ip-or-hostname> --ssh-key <path> [OPTIONS] [-- <args for the script>]
+       $0 [goal] --host <alias in your SSH config>        (address and key come from the config)
 
 Without a goal: report what runs on the host and list what can be done from there.
 
@@ -105,7 +106,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -z "$SSH_HOST" ]] && { log_error "--host is required";    usage; }
-[[ -z "$SSH_KEY"  ]] && { log_error "--ssh-key is required"; usage; }
+resolve_host_alias
+[[ -z "$SSH_KEY"  ]] && { log_error "--ssh-key is required (or --host <an alias in your SSH config that has an IdentityFile>)"; usage; }
 [[ ! -f "$SSH_KEY" ]] && { log_error "SSH key not found: $SSH_KEY"; exit 1; }
 
 SSH_HOST="${SSH_HOST##*@}"
@@ -143,7 +145,15 @@ SSH_OPTS=(
 set_host_args() {
   # %q: the key path is the one value here that is not pattern-checked, and
   # the command built from this is handed to eval at the end.
-  HOST_ARGS="--host ${SSH_HOST} --ssh-key $(printf '%q' "$SSH_KEY")"
+  # A host given as an SSH config alias is printed as that alias, and without
+  # the key when the config supplied it: the script handed over to reads the
+  # same config. The alias matched RE_HOST_ALIAS, so it is safe in the command.
+  if [[ -n "$HOST_ALIAS" ]]; then
+    HOST_ARGS="--host ${HOST_ALIAS}"
+    $KEY_FROM_CONFIG || HOST_ARGS+=" --ssh-key $(printf '%q' "$SSH_KEY")"
+  else
+    HOST_ARGS="--host ${SSH_HOST} --ssh-key $(printf '%q' "$SSH_KEY")"
+  fi
   [[ "$SOL_USER" != "sol" ]] && HOST_ARGS+=" --user ${SOL_USER}"
   [[ "$ADMIN_USER" != "monarch" ]] && HOST_ARGS+=" --admin-user ${ADMIN_USER}"
   # What arise.sh needs to change the client or version of a host it set up:
@@ -569,6 +579,7 @@ route() {
 if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
   if [[ "$STATE" == "unreachable" ]]; then
     log_warn "Cannot SSH to ${SOL_HOST} with ${SSH_KEY}."
+    log_ssh_failure log_warn "$SOL_HOST"
     log_warn "If this is a new server, the ${SOL_USER} user does not exist yet:"
   else
     log_info "${SOL_HOST} is reachable but has no ${VALIDATOR_SH}: no validator is set up."

@@ -436,7 +436,8 @@ done
 # addresses, key and metrics string are checked by hexis_validate_settings.
 # ---------------------------------------------------------------------------
 [[ -z "$SSH_HOST" ]]      && { log_error "--host is required";         usage; }
-[[ -z "$SSH_KEY" ]]       && { log_error "--ssh-key is required";      usage; }
+[[ -n "$SSH_HOST" ]]      && resolve_host_alias
+[[ -z "$SSH_KEY" ]]       && { log_error "--ssh-key is required (or --host <an alias in your SSH config that has an IdentityFile>)"; usage; }
 [[ -z "$IDENTITY_FILE" ]] && { log_error "--identity is required";     usage; }
 [[ -z "$VOTE_ACCOUNT" ]]  && { log_error "--vote-account is required"; usage; }
 
@@ -727,6 +728,7 @@ elif can_ssh "$ADMIN_HOST"; then
 else
   if [[ -z "$ROOT_USER" ]]; then
     log_error "Cannot SSH to ${ADMIN_HOST} with $SSH_KEY"
+    log_ssh_failure log_error "$ADMIN_HOST"
     log_error "On a fresh server, pass --root-user root to create the ${ADMIN_USER} admin user."
     log_error "On a server set up by an older arise.sh, pass --root-user ${SOL_USER} to migrate."
     exit 1
@@ -735,7 +737,11 @@ else
   BOOT_DEST="${ROOT_USER}@${SSH_HOST}"
   log_info "Step 0: Bootstrapping admin user ${ADMIN_USER} via ${BOOT_DEST}"
 
-  can_ssh "$BOOT_DEST" || die "Cannot SSH to ${BOOT_DEST} — check SSH key and host"
+  if ! can_ssh "$BOOT_DEST"; then
+    log_error "Cannot SSH to ${BOOT_DEST} with $SSH_KEY"
+    log_ssh_failure log_error "$BOOT_DEST"
+    exit 1
+  fi
 
   BOOT_PASS=""
   if [[ "$ROOT_USER" == "root" ]]; then

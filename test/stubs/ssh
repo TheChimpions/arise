@@ -8,7 +8,33 @@
 # so a test can assert on what would have run on the host. Files written with
 # 'cat > <path>' are kept there the same way.
 args="$*"
+
+# 'ssh -G <name>': what the operator's SSH config says about a host. Lines of
+# "<alias>|<hostname>|<identityfile>|<port>|<proxyjump>" in $STUB_SSH_CONFIG;
+# a name that is not there is not an alias. Not logged: it connects to nothing.
+if [[ "${1:-}" == "-G" ]]; then
+  name="$2"
+  if [[ -n "${STUB_SSH_CONFIG:-}" && -f "$STUB_SSH_CONFIG" ]]; then
+    while IFS='|' read -r alias hostname identity port jump; do
+      [[ "$alias" == "$name" ]] || continue
+      printf 'user sol\nhostname %s\nport %s\n' "$hostname" "${port:-22}"
+      [[ -n "$jump" ]] && printf 'proxyjump %s\n' "$jump"
+      [[ -n "$identity" ]] && printf 'identityfile %s\n' "$identity"
+      printf 'identityfile ~/.ssh/stub-default-that-does-not-exist\n'
+      exit 0
+    done < "$STUB_SSH_CONFIG"
+  fi
+  printf 'hostname %s\nport 22\n' "$name"
+  exit 0
+fi
 [[ -n "${STUB_LOG:-}" ]] && printf '%s\n' "$args" >> "$STUB_LOG"
+
+# A host that cannot be reached: every connection fails the way ssh does, with
+# $STUB_SSH_FAIL on stderr
+if [[ -n "${STUB_SSH_FAIL:-}" ]]; then
+  printf '%s\n' "$STUB_SSH_FAIL" >&2
+  exit 255
+fi
 
 # The probe for passwordless sudo. A stubbed host asks for a password unless the
 # test says otherwise with STUB_SUDO_NOPASS=1.

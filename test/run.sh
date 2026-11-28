@@ -2864,6 +2864,145 @@ group "client switch (arise.sh on a live host)"
   assert_contains "$(arise "${sw_base[@]}" --dry-run --restart)" "[DRY RUN] --restart: if a validator is running, would wait for a restart window"
 fi
 
+if should_run "alias"; then
+group "SSH config aliases and why a connection failed"
+  # shellcheck source=../lib/hexis.sh
+  source "${ROOT}/lib/hexis.sh"
+  # shellcheck source=../lib/remote.sh
+  source "${ROOT}/lib/remote.sh"
+
+  mkdir -p "$WORK/home/.ssh"
+  cp "$WORK/key" "$WORK/home/.ssh/alias_key"
+  {
+    echo "chimp_main|5.6.7.8|~/.ssh/alias_key|22|"
+    echo "nokey|5.6.7.9||22|"
+    echo "jumped|5.6.7.10|$WORK/key|22|bastion"
+    echo "oddport|5.6.7.11|$WORK/key|2222|"
+    echo "missingkey|5.6.7.12|~/.ssh/not-there|22|"
+  } > "$WORK/sshconfig"
+  al() { ( export HOME="$WORK/home" STUB_SSH_CONFIG="$WORK/sshconfig"; SSH_HOST="$1"; SSH_KEY="${2-}"
+           resolve_host_alias >/dev/null; echo "$SSH_HOST|$SSH_KEY|$HOST_ALIAS|$KEY_FROM_CONFIG" ); }
+
+  it "an alias becomes its address, with the key its config names"
+  assert_eq "$(al chimp_main)" "5.6.7.8|$WORK/home/.ssh/alias_key|chimp_main|true"
+  it "a key given on the command line wins over the config's"
+  assert_eq "$(al chimp_main /my/key)" "5.6.7.8|/my/key|chimp_main|false"
+  it "an alias with no key of its own leaves the key to be asked for"
+  assert_eq "$(al nokey)" "5.6.7.9||nokey|false"
+  it "a key the config names but that does not exist is not used"
+  assert_eq "$(al missingkey)" "5.6.7.12||missingkey|false"
+  it "an alias with a proxy is connected to through the alias, so ssh keeps the proxy"
+  assert_eq "$(al jumped)" "jumped|$WORK/key|jumped|true"
+  it "and so is one with its own port"
+  assert_eq "$(al oddport)" "oddport|$WORK/key|oddport|true"
+  it "an IP address is left alone"
+  assert_eq "$(al 1.2.3.4 /k)" "1.2.3.4|/k||false"
+  it "a name the config does not know is left alone"
+  assert_eq "$(al validator.example.com /k)" "validator.example.com|/k||false"
+  it "something that is not a name is never looked up"
+  assert_eq "$(al '-oProxyCommand=evil' /k)" "-oProxyCommand=evil|/k||false"
+  it "a user@ in front of an alias is dropped before it is looked up"
+  assert_eq "$(al sol@chimp_main)" "5.6.7.8|$WORK/home/.ssh/alias_key|chimp_main|true"
+
+  al_host() {
+    printf '%s\n' '*echo ok*|ok' '*system-facts*|agave_active=active\nfd_enabled=disabled\nfd_release=\nfd_config=no' \
+      '*cat /home/sol/validator.sh*|#!/bin/bash\nexec agave-validator \\\\\\\\\n    --identity /home/sol/identity.json \\\\\\\\\n    --block-engine-url https://ny.mainnet.block-engine.jito.wtf \\\\\\\\\n    --expected-genesis-hash 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d \\\\\\\\\n    --ledger /mnt/ledger'
+  }
+  al_host > "$WORK/alias-host.responses"
+  export STUB_RELEASES='v26.2.0+concorde.1|firedancer-linux-amd64\nv5.0.0+concorde.1|agave-validator-linux-amd64,checksums.txt'
+  out=$(HOME="$WORK/home" STUB_SSH_CONFIG="$WORK/sshconfig" STUB_RESPONSES="$WORK/alias-host.responses" \
+        STUB_LOG="$WORK/alias.log" system --host chimp_main)
+  it "system.sh takes the address and key from the alias, with no --ssh-key"
+  assert_contains "$out" "Host:            sol@5.6.7.8"
+  it "it connects to the address with the config's key"
+  assert_contains "$(cat "$WORK/alias.log")" "-i $WORK/home/.ssh/alias_key sol@5.6.7.8"
+  it "the commands it prints use the alias and leave the key to the config"
+  assert_contains "$out" "./reawaken.sh stage --host chimp_main --fd-tag"
+  it "and so does the line for running a goal"
+  assert_contains "$out" "<goal> --host chimp_main"
+  it "they carry no key path"
+  assert_not_contains "$(grep -E 'reawaken.sh|<goal>' <<<"$out")" "--ssh-key"
+
+  out=$(HOME="$WORK/home" STUB_SSH_CONFIG="$WORK/sshconfig" STUB_RESPONSES="$WORK/alias-host.responses" \
+        system --host chimp_main --ssh-key "$WORK/key")
+  it "a key given beside the alias is carried in the printed commands"
+  assert_contains "$out" "--host chimp_main --ssh-key $WORK/key"
+
+  out=$(HOME="$WORK/home" STUB_SSH_CONFIG="$WORK/sshconfig" system --host nokey)
+  it "an alias with no key says how to give one"
+  assert_contains "$out" "--ssh-key is required (or --host <an alias in your SSH config that has an IdentityFile>)"
+
+  for script in ascend reawaken; do
+    mode=upgrade; extra=(--hexis-binary "$WORK/binary")
+    if [[ "$script" == reawaken ]]; then mode=status; extra=(); fi
+    it "$script.sh takes an alias too"
+    out=$( (cd "$ROOT" && HOME="$WORK/home" STUB_SSH_CONFIG="$WORK/sshconfig" STUB_EXIT=1 \
+      ./"$script".sh "$mode" --host chimp_main ${extra[@]+"${extra[@]}"}) 2>&1 )
+    assert_contains "$out" "Host: sol@5.6.7.8"
+  done
+  it "arise.sh takes an alias too"
+  out=$(HOME="$WORK/home" STUB_SSH_CONFIG="$WORK/sshconfig" arise --host chimp_main --identity "$WORK/id.json" \
+    --vote-account 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2 --network testnet --client-version v4.4.1-jito --dry-run)
+  assert_contains "$out" "sol@5.6.7.8"
+  it "arise.sh does not record how the host was reached"
+  assert_not_contains "$(sed -n '/\.arise-flags (mode 600)/,/^$/p' <<<"$out")" "chimp_main"
+
+  # Why a connection failed
+  SSH_KEY="$WORK/key"
+  ex() { ssh_explain_failure "$1" "sol@1.2.3.4"; }
+  it "a timeout is told apart"
+  assert_contains "$(ex 'ssh: connect to host 1.2.3.4 port 22: Operation timed out')" "no answer from 1.2.3.4 within 10 seconds"
+  it "Linux's wording of a timeout is the same case"
+  assert_contains "$(ex 'ssh: connect to host 1.2.3.4 port 22: Connection timed out')" "no answer from 1.2.3.4"
+  it "a refused connection is told apart"
+  assert_contains "$(ex 'ssh: connect to host 1.2.3.4 port 22: Connection refused')" "nothing accepts SSH on port 22"
+  it "a refused key names the user and what to check"
+  assert_contains "$(ex 'sol@1.2.3.4: Permission denied (publickey).')" "refused this key for 'sol': that user does not exist there, or the key is not in its authorized_keys"
+  it "a key with no passphrase is not blamed on the agent"
+  assert_not_contains "$(ex 'sol@1.2.3.4: Permission denied (publickey).')" "passphrase"
+  ssh-keygen -q -t ed25519 -N 'a passphrase' -f "$WORK/lockedkey" <<<y >/dev/null 2>&1
+  it "a key with a passphrase that no agent holds is pointed out"
+  assert_contains "$(SSH_KEY="$WORK/lockedkey" SSH_AUTH_SOCK="$WORK/no-agent" ex 'sol@1.2.3.4: Permission denied (publickey).')" \
+    "has a passphrase and is not loaded in your ssh-agent"
+  it "a changed host key says not to connect unless the server was reinstalled"
+  out=$(ex '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@
+Host key verification failed.')
+  assert_contains "$out" "ssh-keygen -R 1.2.3.4"
+  assert_contains "$out" "do not connect"
+  it "a name that does not resolve is told apart"
+  assert_contains "$(ex 'ssh: Could not resolve hostname nope: nodename nor servname provided')" "does not resolve"
+  it "a connection closed before login suggests a ban"
+  assert_contains "$(ex 'kex_exchange_identification: Connection closed by remote host')" "fail2ban may have banned this address"
+  it "an error it does not know is quoted, without control characters"
+  assert_eq "$(ex "$(printf 'first line\nsomething \033[31mnew\033[0m happened')")" "ssh said: something [31mnew[0m happened"
+  it "no error text at all is said plainly"
+  assert_eq "$(ex '')" "ssh gave no reason"
+
+  out=$(STUB_SSH_FAIL='ssh: connect to host 1.2.3.4 port 22: Connection refused' system --host 1.2.3.4 --ssh-key "$WORK/key")
+  it "system.sh says why a host cannot be reached"
+  assert_contains "$out" "Why: 1.2.3.4 answers, but nothing accepts SSH on port 22"
+  it "and still points a new server at arise.sh"
+  assert_contains "$out" "./arise.sh --host 1.2.3.4"
+
+  for script in ascend reawaken; do
+    mode=upgrade; extra=(--hexis-binary "$WORK/binary")
+    if [[ "$script" == reawaken ]]; then mode=status; extra=(); fi
+    it "$script.sh says why a host cannot be reached"
+    out=$( (cd "$ROOT" && STUB_SSH_FAIL='sol@1.2.3.4: Permission denied (publickey).' \
+      ./"$script".sh "$mode" --host 1.2.3.4 --ssh-key "$WORK/key" ${extra[@]+"${extra[@]}"}) 2>&1 )
+    assert_contains "$out" "Why: 1.2.3.4 refused this key for 'sol'"
+  done
+
+  it "arise.sh says why the admin login failed"
+  out=$(STUB_SSH_FAIL='ssh: connect to host 1.2.3.4 port 22: Operation timed out' arise --host 1.2.3.4 --ssh-key "$WORK/key" \
+    --identity "$WORK/id.json" --vote-account 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2 --network testnet --client-version v4.4.1-jito)
+  assert_contains "$out" "Why: no answer from 1.2.3.4 within 10 seconds"
+  it "arise.sh says why the --root-user login failed"
+  out=$(STUB_SSH_FAIL='root@1.2.3.4: Permission denied (publickey).' arise --host 1.2.3.4 --ssh-key "$WORK/key" --root-user root \
+    --identity "$WORK/id.json" --vote-account 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2 --network testnet --client-version v4.4.1-jito)
+  assert_contains "$out" "Why: 1.2.3.4 refused this key for 'root'"
+fi
+
 if should_run "health"; then
 group "validator health in system.sh"
   # shellcheck source=../lib/hexis.sh

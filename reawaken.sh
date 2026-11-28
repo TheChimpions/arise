@@ -259,7 +259,8 @@ done
 # Validation
 # ---------------------------------------------------------------------------
 [[ -z "$SSH_HOST" ]] && { log_error "--host is required";    usage; }
-[[ -z "$SSH_KEY"  ]] && { log_error "--ssh-key is required"; usage; }
+resolve_host_alias
+[[ -z "$SSH_KEY"  ]] && { log_error "--ssh-key is required (or --host <an alias in your SSH config that has an IdentityFile>)"; usage; }
 [[ ! -f "$SSH_KEY" ]] && { log_error "SSH key not found: $SSH_KEY"; exit 1; }
 
 SSH_HOST="${SSH_HOST##*@}"
@@ -503,6 +504,7 @@ log_info "Mode: ${MODE}  Host: ${SOL_HOST}  Firedancer dir: ${FD_DIR}"
 
 if ! probe "echo ok" | grep -q ok; then
   log_error "Cannot SSH to ${SOL_HOST}"
+  log_ssh_failure log_error "$SOL_HOST"
   exit 1
 fi
 
