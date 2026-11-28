@@ -55,7 +55,9 @@ usage() {
 Usage: $0 [goal] --host <ip-or-hostname> --ssh-key <path> [OPTIONS] [-- <args for the script>]
        $0 [goal] --host <alias in your SSH config>        (address and key come from the config)
 
-Without a goal: report what runs on the host and list what can be done from there.
+Without a goal: report what runs on the host and what can be done from there. At a
+terminal it then asks which of those to do, and runs it. This is the only script you need
+to run for a host that has a validator: it hands each step to the script that owns it.
 
 Goals:
   upgrade      Newest release of the client the host runs today
@@ -77,7 +79,8 @@ Options:
   --user <name>        Validator user (default: ${SOL_USER})
   --admin-user <name>  Admin user that holds sudo (default: ${ADMIN_USER})
   --agave-service <n>  Agave systemd unit (default: ${AGAVE_SERVICE})
-  --print              Show the command for the goal, do not run it
+  --print              Show the command for the goal, do not run it. Without a goal:
+                       show, under each move, the command it runs
   -h, --help           Show this help
 
 Everything after '--' goes to the script that is run, e.g. '-- --dry-run' or '-- --now'.
@@ -156,6 +159,9 @@ set_host_args() {
   fi
   [[ "$SOL_USER" != "sol" ]] && HOST_ARGS+=" --user ${SOL_USER}"
   [[ "$ADMIN_USER" != "monarch" ]] && HOST_ARGS+=" --admin-user ${ADMIN_USER}"
+  # The same, for this script: it also needs to know a unit that is not the default
+  SYSTEM_ARGS="$HOST_ARGS"
+  [[ "$AGAVE_SERVICE" != "sol" ]] && SYSTEM_ARGS+=" --agave-service ${AGAVE_SERVICE}"
   # What arise.sh needs to change the client or version of a host it set up:
   # the flags it recorded there on its last run, or the ones to fill in.
   if [[ -n "${ARISE_RECORDED:-}" ]]; then
@@ -666,26 +672,74 @@ if [[ -z "$GOAL" ]] && $NOT_MAINNET; then
   exit 0
 fi
 
+# describe — sets DESC: what the command in CMD does, in plain words
+describe() {
+  DESC=""
+  case "$CMD" in
+    *"ascend.sh upgrade"*)    DESC="Upgrade the Hexis Agave client, $(fact agave_release) -> ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
+    *"ascend.sh migrate"*)    DESC="Move from ${SOURCE_LABEL} onto the Hexis Agave client ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
+    *"reawaken.sh stage"*)    DESC="Move to Firedancer, step 1 of 2: put ${NEW_FD} on the host. Nothing is stopped or started" ;;
+    *"reawaken.sh cutover"*)
+      if [[ "$STATE" == "firedancer" ]]; then DESC="Finish the move to Firedancer: it is running, the last steps are still to do"
+      else DESC="Move to Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(fact fd_release)"; fi ;;
+    *"reawaken.sh upgrade"*)  DESC="Upgrade Firedancer, $(fact fd_release) -> ${NEW_FD}. Restarts it" ;;
+    *"reawaken.sh rollback"*) DESC="Go back from Firedancer to ${SOURCE_LABEL}" ;;
+  esac
+}
+
+MENU=()
 if [[ -z "$GOAL" ]]; then
   echo "  From here:"
   for g in upgrade hexis firedancer agave; do
     route "$g"
     [[ -z "$CMD" ]] && continue
-    printf '    %-11s %s\n' "$g" "$CMD"
-    [[ -n "$NOTE" ]] && printf '    %-11s   (%s)\n' "" "$NOTE"
+    describe
+    MENU+=("$g")
+    # What the move does, then the command for it: this script with the goal.
+    # What that hands over to is shown only when asked for with --print.
+    printf '    %-11s %s\n' "$g" "$DESC"
+    printf '    %-11s   %s %s %s\n' "" "$0" "$g" "$SYSTEM_ARGS"
+    $PRINT_ONLY && printf '    %-11s   runs: %s\n' "" "$CMD"
+    [[ -n "$NOTE" ]] && $PRINT_ONLY && printf '    %-11s   (%s)\n' "" "$NOTE"
   done
   route upgrade
   [[ -z "$CMD" && "$NOTE" == already* ]] && echo "    upgrade     nothing to do: ${NOTE}"
   [[ -z "$CMD" && "$STATE" == "firedancer" ]] && $FD_IS_VANILLA && echo "    upgrade     ${VANILLA_UPGRADE_HINT}"
   echo ""
-  echo "  Run one of them:  $0 <goal> ${HOST_ARGS}"
-  echo ""
+  if [[ ${#MENU[@]} -gt 0 ]]; then
+    echo "  Each one asks before it stops or starts a validator, and uses the newest release"
+    echo "  at the time it is run: add --tag <tag> to hold it to one."
+    echo ""
+  fi
   report_arise_hint
   if [[ "$STATE" == "firedancer" ]]; then
     echo "  Here that installs the client beside Firedancer; 'agave' above then switches to it."
   fi
   echo ""
-  exit 0
+  # At a terminal: ask which move to make, and carry on with it
+  if [[ ${#MENU[@]} -eq 0 ]] || $PRINT_ONLY || ! hexis_can_prompt; then
+    exit 0
+  fi
+  echo "  What do you want to do?"
+  i=0
+  for g in "${MENU[@]}"; do
+    i=$((i + 1))
+    route "$g"; describe
+    printf '    %d) %-11s %s\n' "$i" "$g" "$DESC"
+  done
+  echo "    q) nothing — leave the host as it is"
+  IFS= read -rp "  Choice [q]: " choice || choice=""
+  echo ""
+  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#MENU[@]} )); then
+    GOAL="${MENU[$((choice - 1))]}"
+  else
+    # A goal typed by name is taken too
+    for g in "${MENU[@]}"; do [[ "$choice" == "$g" ]] && GOAL="$g"; done
+  fi
+  if [[ -z "$GOAL" ]]; then
+    log_info "Nothing was changed."
+    exit 0
+  fi
 fi
 
 route "$GOAL"
@@ -698,13 +752,69 @@ if [[ -z "$CMD" ]]; then
   exit 1
 fi
 
+# What a move needs from you and was not given after '--' is asked for here,
+# so the script it is handed to does not stop for the lack of it.
+pass_has() { local a; for a in ${PASS[@]+"${PASS[@]}"}; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
+if [[ "$CMD" == *"ascend.sh migrate"* ]] && ! pass_has --hexis-signer && ! $PRINT_ONLY && hexis_can_prompt; then
+  echo "  The Hexis arb client signs with a keypair: the signing_key.json Hexis gave you."
+  while :; do
+    IFS= read -rp "  Path to it on this machine (Enter to have one made on the host): " signer || signer=""
+    [[ -z "$signer" ]] && break
+    signer="${signer/#\~\//$HOME/}"
+    if [[ -f "$signer" ]]; then PASS+=(--hexis-signer "$signer"); break; fi
+    echo "  No such file: ${signer}"
+  done
+  echo ""
+fi
+
 [[ ${#PASS[@]} -gt 0 ]] && CMD+="$(printf ' %q' "${PASS[@]}")"
-[[ -n "$NOTE" ]] && log_info "$NOTE"
+describe
+[[ -n "$DESC" ]] && log_info "${GOAL}: ${DESC}"
 if $PRINT_ONLY; then
+  [[ -n "$NOTE" ]] && log_info "$NOTE"
   log_info "Would run: ${CMD}"
   exit 0
 fi
 log_info "Running: ${CMD}"
 echo ""
 cd "$ROOT"
-eval "exec ${CMD}"
+# Run, not exec: what comes after a step is said, or offered, from here
+STAGED_NOW=false
+[[ "$CMD" == *"reawaken.sh stage"* ]] && STAGED_NOW=true
+rc=0
+eval "${CMD}" || rc=$?
+echo ""
+if [[ $rc -ne 0 ]]; then
+  log_error "'${GOAL}' did not finish (exit ${rc}). Nothing further was done from here."
+  log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+  exit "$rc"
+fi
+
+if $STAGED_NOW && ! pass_has --dry-run; then
+  # Step 2 of 2. reawaken.sh asks again before it stops anything.
+  NEXT="./reawaken.sh cutover ${HOST_ARGS}"
+  log_info "Firedancer is staged; ${SOURCE_LABEL} is still running and nothing was restarted."
+  log_info "The next step is the cutover: it stops ${SOURCE_LABEL} and starts Firedancer."
+  if hexis_can_prompt; then
+    IFS= read -rp "  Cut over now? [y/N]: " answer || answer=""
+    echo ""
+    if [[ "$answer" == "y" || "$answer" == "Y" || "$answer" == "yes" ]]; then
+      log_info "Running: ${NEXT}"
+      echo ""
+      rc=0
+      eval "${NEXT}" || rc=$?
+      echo ""
+      if [[ $rc -ne 0 ]]; then
+        log_error "The cutover did not finish (exit ${rc})."
+        log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+        exit "$rc"
+      fi
+      log_info "Done. See how the host is doing:  $0 ${SYSTEM_ARGS}"
+      exit 0
+    fi
+  fi
+  log_info "When you are ready:  $0 firedancer ${SYSTEM_ARGS}"
+  exit 0
+fi
+
+log_info "Done. See how the host is doing:  $0 ${SYSTEM_ARGS}"

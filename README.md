@@ -321,16 +321,35 @@ With Firedancer on either host the commands differ: see [docs/firedancer.md](doc
 
 ## Servers that already run a validator
 
-`system.sh` looks at a host and says which of the other scripts applies to it. Without a
-goal it only reports, and changes nothing:
+`system.sh` is the one script to run for a host that already has a validator. It looks at
+the host, says how it is doing and what can be done from there, and hands each step to the
+script that owns it:
 
 ```bash
-# What does this host run, and what can be done from here? Read-only.
+# What does this host run, and what can be done from here?
 ./system.sh --host <ip> --ssh-key ~/.ssh/<key>
 
-# Then name the goal: upgrade | hexis | firedancer | agave
+# Or name the goal straight away: upgrade | hexis | firedancer | agave
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
+
+Without a goal the report itself changes nothing. At a terminal it ends by asking which of
+the moves you want, by number or name; `q` or Enter leaves the host as it is. Run from a
+script or a pipe, it asks nothing and only reports.
+
+It then stays with you through the move:
+
+- What a move needs and you did not give is asked for: the `hexis` goal asks for the
+  signer keypair's path, or Enter to have one made on the host.
+- Moving to Firedancer is two steps. When staging has worked it says so and asks whether
+  to cut over now; anything but `y` leaves the host staged, and `./system.sh firedancer`
+  picks it up later.
+- A step that fails is reported with its exit status, nothing further is run, and you are
+  pointed back at the report to see what state the host is in.
+- The scripts behind the goals still ask before they stop or start a validator.
+
+`--print` shows the `ascend.sh` or `reawaken.sh` command behind each move, and with a goal
+shows that command without running it.
 
 **Hosts from your SSH config.** `--host` also takes a `Host` alias from `~/.ssh/config`,
 in all four scripts. The address comes from the alias's `HostName`, and with no
@@ -348,8 +367,9 @@ the scripts log in as the validator user and the admin user whatever the config 
 such an alias needs a name without an underscore.
 
 It shows the client and release the host runs, whether Firedancer is installed, staged
-or running, the newest Hexis Agave and Firedancer releases, and the command for each
-move that is possible from there.
+or running, the newest Hexis Agave and Firedancer releases, and each move that is possible
+from there: as `./system.sh <goal> ...`, which is the command to run, with the `ascend.sh`
+or `reawaken.sh` command that goal runs shown under it.
 
 **How the validator is doing.** The report asks the validator's own RPC on the host
 (`127.0.0.1`, the `--rpc-port` in `validator.sh`) and shows:
