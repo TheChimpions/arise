@@ -132,6 +132,7 @@ claims depend on.
 | `--root-user` | Existing user with root or sudo access (e.g. `root`). First run only — used to create the admin user, never again. |
 | `--admin-user` | Name of the admin user that holds sudo (default: `monarch`) |
 | `--keep-root-login` | Keep key-based root SSH login enabled (default: disabled) |
+| `--host-key-fingerprint` | `SHA256:...` fingerprint of the server's SSH host key, from your provider's console. The host must have that key or nothing connects. Taken by all four scripts |
 
 **Client:**
 
@@ -227,7 +228,7 @@ Agave 4.3 renamed the validator's XDP flags (`--experimental-retransmit-xdp-cpu-
 - **A Firedancer host is different: there the `sol` login is as good as root.** Firedancer starts as root, and `firedancer.service` runs the binary and the config in `/home/sol/firedancer`, which `sol` owns. Anyone who can log in as `sol` can replace either and has root at the next start. On such a host, guard `sol`'s SSH key the way you guard the admin's. This holds from the first `reawaken.sh stage` on.
 - **XDP gives the validator process network capabilities.** With XDP on (the default) the process holds `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF` and `CAP_PERFMON`, the four XDP needs and no others. `CAP_NET_ADMIN` is enough to change firewall rules, so the firewall does not contain a `sol` account that has been taken over. `--no-xdp` leaves them out.
 - **SSH is key-only, and it is checked.** The settings go in `/etc/ssh/sshd_config.d/00-arise.conf` so they win over cloud-init's defaults. The script then reads sshd's effective configuration and rolls back and stops if anything overrides them. A `Match` block that only applies to some users or addresses is not seen by that check.
-- **The first connection trusts the host key it is shown.** Check the fingerprint against your provider's console, or put the key in `known_hosts` before the first run. A key that changes later is refused.
+- **The first connection trusts the host key it is shown, unless you give its fingerprint.** With `--host-key-fingerprint SHA256:...` (from your provider's console, or `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server) the host's key is compared before anything connects, added to `known_hosts` when it matches, and the run stops when it does not. Without the flag `arise.sh` warns when the host is not in `known_hosts` yet. A key that changes later is refused either way.
 - **The firewall opens only SSH and the validator's port range** (8000–8026, the minimum width Agave 4 accepts), plus the Hexis Control port to one address with `--hexis`. RPC is bound to `127.0.0.1`, kept out of gossip with `--private-rpc`, and not opened. Rules that were already in `ufw` are left as they are, apart from the old 8000–10000 one.
 - **No secret is a file or an argument on the way to the server.** Scripts and the sudo password go over SSH stdin, no password appears in a process list on the server, and keypairs are created mode 600 from the first byte. This is `lib/remote.sh`, shared by `arise.sh`, `ascend.sh` and `reawaken.sh`. On your own machine, a Hexis credential given as a flag is in your shell history and process list (use `hexis.env`), and `--dry-run` prints the files it would write, credentials included.
 - **Nothing GitHub-related goes on the server.** Public clients are cloned over HTTPS. Private releases (Hexis, Firedancer) are downloaded on your machine with `gh` and streamed up after their SHA-256 matches the release's checksum file. A release with no checksum for the file is refused.
@@ -320,20 +321,72 @@ With Firedancer on either host the commands differ: see [docs/firedancer.md](doc
 
 ## Servers that already run a validator
 
-`system.sh` looks at a host and says which of the other scripts applies to it. Without a
-goal it only reports, and changes nothing:
+`system.sh` is the one script to run for a host that already has a validator. It looks at
+the host, says how it is doing and what can be done from there, and hands each step to the
+script that owns it:
 
 ```bash
-# What does this host run, and what can be done from here? Read-only.
+# What does this host run, and what can be done from here?
 ./system.sh --host <ip> --ssh-key ~/.ssh/<key>
 
-# Then name the goal: upgrade | hexis | firedancer | agave
+# Or name the goal straight away: upgrade | hexis | firedancer | agave
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
 
+Without a goal the report itself changes nothing. At a terminal it ends by asking which of
+the moves you want, by number or name; `q` or Enter leaves the host as it is. Run from a
+script or a pipe, it asks nothing and only reports.
+
+It then stays with you through the move:
+
+- What a move needs and you did not give is asked for: the `hexis` goal asks for the
+  signer keypair's path, or Enter to have one made on the host.
+- Moving to Firedancer is two steps. When staging has worked it says so and asks whether
+  to cut over now; anything but `y` leaves the host staged, and `./system.sh firedancer`
+  picks it up later.
+- A step that fails is reported with its exit status, nothing further is run, and you are
+  pointed back at the report to see what state the host is in.
+- The scripts behind the goals still ask before they stop or start a validator.
+
+`--print` shows the `ascend.sh` or `reawaken.sh` command behind each move, and with a goal
+shows that command without running it.
+
+**Hosts from your SSH config.** `--host` also takes a `Host` alias from `~/.ssh/config`,
+in all four scripts. The address comes from the alias's `HostName`, and with no
+`--ssh-key` the key is its first `IdentityFile` that exists:
+
+```bash
+./system.sh --host chimp_main
+./system.sh upgrade --host chimp_main
+```
+
+The commands `system.sh` prints then use the alias too. The alias's `User` is not used:
+the scripts log in as the validator user and the admin user whatever the config says, so
+`--admin-user` is still yours to pass. An alias with its own `Port`, `ProxyJump` or
+`ProxyCommand` is connected to through the alias itself, so ssh keeps applying them;
+such an alias needs a name without an underscore.
+
 It shows the client and release the host runs, whether Firedancer is installed, staged
-or running, the newest Hexis Agave and Firedancer releases, and the command for each
-move that is possible from there.
+or running, the newest Hexis Agave and Firedancer releases, and each move that is possible
+from there: as `./system.sh <goal> ...`, which is the command to run, with the `ascend.sh`
+or `reawaken.sh` command that goal runs shown under it.
+
+**How the validator is doing.** The report asks the validator's own RPC on the host
+(`127.0.0.1`, the `--rpc-port` in `validator.sh`) and shows:
+
+- which key file `identity.json` points at, its pubkey, and whether the vote account
+  votes through it, which is what tells the voting node from a spare
+- the version the running Jito or Agave validator reports of itself (a Hexis host is named by its release)
+- whether the node is caught up or how many slots behind, and how long the service has run
+- the vote account: voting or delinquent, slots since its last vote, active stake
+- time to this identity's next leader slot and how many are left this epoch
+- how full the ledger, accounts and root disks are
+- clock sync, a pending reboot, and whether perch is running
+
+Sync, vote and leader lines are the node's own view: a node that is far behind is also
+behind on who is delinquent. A line whose value could not be read is left out. On a
+Firedancer host nothing answers on the RPC port unless it was staged with
+`--enable-rpc`, and the report says so; the identity, disk and host lines are still shown.
 
 **Admin user.** The other scripts do their root work through an admin user, `monarch` by
 default. On a host where that login does not take your key (one set up before the admin
@@ -341,6 +394,19 @@ user existed, say), `system.sh` tries the host's other login accounts with the s
 and uses the first that gets in and holds sudo. It says which one it found, and every
 command it prints or runs carries `--admin-user <name>`. An `--admin-user` you pass is
 used as given.
+
+**The flags the host was set up with.** `arise.sh` ends each run by writing its flags to
+`/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back, so the `arise.sh`
+command it prints for a client or version change is the real one instead of one with
+placeholders. Never written: the Hexis credentials, `--metrics-config`, paths to files on
+your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`,
+`--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to
+one run (`--restart`, `--dry-run`, `--confirm-format`, the restart window). Add those back
+yourself. A release picked from the list and a commission typed at the prompt are
+recorded as if they had been flags. A host set up before this has no such file until
+`arise.sh` runs on it again; until then the printed command carries the vote account and
+the network read from `validator.sh`, and placeholders for the rest. The validator user owns the file, so `system.sh` takes only
+lines that are a plain flag and value, and prints the command without running it.
 
 **Host checks.** The report also looks at a few things that are wrong whatever client
 runs, each with the command that fixes it: a `/` not owned by root, the validator user
@@ -390,7 +456,8 @@ back to `cutover`, which then only does those steps.
 
 `arise.sh` describes what a host should be, so changing client is the same command
 with a different `--client`. Run it with the flags the host was set up with, the new
-client, and `--restart`:
+client, and `--restart`. `./system.sh --host <ip> --ssh-key <key>` prints that command
+with the flags recorded on the host:
 
 ```bash
 # Jito -> Agave
@@ -452,7 +519,7 @@ Hexis and run on mainnet only. Vanilla Firedancer needs neither, only a binary y
 
 **"Could not auto-detect Jito region"** — the script will warn and continue. Open `~/validator.sh` on the server and replace the `<FILL_IN_...>` placeholders with values from https://jito.network/docs or pass `--jito-region` on the next run.
 
-**"Cannot SSH to monarch@..."** — the admin user does not exist yet. Pass `--root-user root` on a fresh server, or `--root-user sol` on a server set up by an older version.
+**"Cannot SSH to ..."** — the line under it starting `Why:` says what ssh reported: no answer, a refused connection, a key the server did not accept, a key with a passphrase that is not in your agent (the scripts cannot prompt: `ssh-add <key>`), a host key that changed, or a name that does not resolve. When the admin user is the one refused on a fresh server, it does not exist yet: pass `--root-user root`, or `--root-user sol` on a server set up by an older version.
 
 **"effective sshd config is missing ..."** — another file in `/etc/ssh/sshd_config.d/` that sorts before `00-arise.conf`, or a `Match` block, overrides the hardening. The change was rolled back; remove the conflicting setting and rerun.
 
