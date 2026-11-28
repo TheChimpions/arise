@@ -15,12 +15,31 @@
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+# Colour goes to a terminal and nowhere else: a pipe, a file or a CI log gets
+# plain text. NO_COLOR (https://no-color.org) turns it off at a terminal, and
+# FORCE_COLOR=1 turns it on without one, for 'less -R' and the like.
+UI_COLOR=false
+if [[ -z "${NO_COLOR:-}" ]] && { [[ "${FORCE_COLOR:-}" == "1" ]] || [[ -t 1 && "${TERM:-dumb}" != "dumb" ]]; }; then
+  UI_COLOR=true
+fi
+if $UI_COLOR; then
+  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
+  BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+else
+  RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; DIM=''; NC=''
+fi
 
-log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
+# A "Step N: ..." line is a heading in a long run: in colour it stands apart,
+# so the place a run has reached can be found by eye. Without colour it is an
+# ordinary [INFO] line, as it always was.
+log_info() {
+  if $UI_COLOR && [[ "${1:-}" == "Step "* ]]; then
+    echo ""
+    echo -e "${BOLD}${CYAN}▸ $*${NC}"
+  else
+    echo -e "${GREEN}[INFO]${NC}  $*"
+  fi
+}
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 # need_arg "$@" — in a flag loop: the flag at $1 takes a value, and there is one.

@@ -351,6 +351,13 @@ It then stays with you through the move:
 `--print` shows the `ascend.sh` or `reawaken.sh` command behind each move, and with a goal
 shows that command without running it.
 
+**Colour.** At a terminal the report is coloured: green for what is well, yellow for what
+wants a look (a pending reboot, a disk over 80%, a host check that found something), red
+for what is wrong (delinquent, slots behind, a disk over 90%, a unit that is not active).
+In `arise.sh` and the other scripts each `Step N` line is a heading. Piped or redirected
+output is plain text, the same words without the colour. `NO_COLOR=1` turns colour off at
+a terminal, and `FORCE_COLOR=1` turns it on without one, for `| less -R`.
+
 **Hosts from your SSH config.** `--host` also takes a `Host` alias from `~/.ssh/config`,
 in all four scripts. The address comes from the alias's `HostName`, and with no
 `--ssh-key` the key is its first `IdentityFile` that exists:

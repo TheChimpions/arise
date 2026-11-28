@@ -3248,7 +3248,7 @@ STUB
   it "system.sh shows how full the ledger, accounts and root disks are"
   assert_contains "$out" "Disks:           ledger 61% used, 1.2T free   accounts 40% used, 800G free   / 20% used, 150G free"
   it "system.sh shows clock sync, a pending reboot and perch"
-  assert_contains "$out" "Host:            clock synchronised, a reboot is pending (package updates), perch is watching"
+  assert_contains "$out" "Machine:         clock synchronised, a reboot is pending (package updates), perch is watching"
   it "the health check asks the RPC port validator.sh names, for this identity and vote account"
   assert_contains "$(cat "$WORK/hl-ok.log")" "port='8899'; identity='$HC_ID'; vote='$HC_VOTE'"
   it "the moves offered are still there below the health lines"
@@ -3266,7 +3266,7 @@ STUB
   it "system.sh says an identity has no leader slots this epoch"
   assert_contains "$out" "Leader slots:    none this epoch for this identity"
   it "system.sh says when the clock is not synchronised and perch is not running"
-  assert_contains "$out" "Host:            clock NOT synchronised, perch is not running"
+  assert_contains "$out" "Machine:         clock NOT synchronised, perch is not running"
 
   hl_host 'rpc=down' '' > "$WORK/hl-down.responses"
   out=$(STUB_RESPONSES="$WORK/hl-down.responses" system "${hl[@]}")
@@ -3308,6 +3308,44 @@ STUB
   out=$(STUB_RESPONSES="$WORK/hl-novote.responses" system "${hl[@]}")
   it "a vote account that could not be read stays a placeholder"
   assert_contains "$out" "--vote-account <pubkey> --network <net>"
+  # Colour: for a terminal only, and never a change to what is said
+  ESC=$'\033'
+  strip_colour() { sed -E "s/${ESC}\[[0-9;]*m//g"; }
+  hl_host 'rpc=up\nbehind=0\nvote=current\nvote_lag=2\nvote_here=yes\nleader_total=8\nleader_left=4\nleader_in=600' \
+    '\nagave_since=600\ndisk_ledger=92% 81G\ndisk_accounts=85% 200G\ndisk_root=20% 150G\nclock_synced=yes\nreboot_required=yes\nperch_active=active\nchk_groups=sol docker' > "$WORK/hl-colour.responses"
+  plain=$(STUB_RESPONSES="$WORK/hl-colour.responses" system "${hl[@]}")
+  colour=$(FORCE_COLOR=1 STUB_RESPONSES="$WORK/hl-colour.responses" system "${hl[@]}")
+  it "output that is not going to a terminal has no colour codes"
+  assert_not_contains "$plain" "$ESC"
+  it "FORCE_COLOR=1 turns colour on without a terminal"
+  assert_contains "$colour" "$ESC"
+  it "with the colour taken out, the report says exactly what the plain one says"
+  assert_eq "$(strip_colour <<<"$colour")" "$plain"
+  it "NO_COLOR wins over FORCE_COLOR"
+  assert_not_contains "$(NO_COLOR=1 FORCE_COLOR=1 STUB_RESPONSES="$WORK/hl-colour.responses" system "${hl[@]}")" "$ESC"
+  it "what is well is green"
+  assert_contains "$colour" "${ESC}[32mcaught up${ESC}[0m"
+  it "a disk that is nearly full is red"
+  assert_contains "$colour" "ledger ${ESC}[31m92% used${ESC}[0m"
+  it "one that is filling up is yellow"
+  assert_contains "$colour" "accounts ${ESC}[33m85% used${ESC}[0m"
+  it "one with room is left plain"
+  assert_contains "$colour" "/ 20% used"
+  it "a pending reboot is yellow"
+  assert_contains "$colour" "${ESC}[33ma reboot is pending${ESC}[0m"
+  it "a host check that found something is marked in yellow"
+  assert_contains "$colour" "${ESC}[33m!${ESC}[0m  sol is in the docker group"
+  it "an inactive unit is not painted as active"
+  hl_host 'rpc=down' '' | sed 's/agave_active=active/agave_active=inactive/' > "$WORK/hl-inactive.responses"
+  assert_contains "$(FORCE_COLOR=1 STUB_RESPONSES="$WORK/hl-inactive.responses" system "${hl[@]}")" "sol.service ${ESC}[31minactive${ESC}[0m"
+  it "the report is grouped: the validator, then the machine, then the releases"
+  assert_order "$plain" "Leader slots:" "Disks:"
+  assert_order "$plain" "Host checks:" "Newest releases:"
+
+  it "in colour, a step of a long run is a heading on its own line"
+  assert_contains "$(FORCE_COLOR=1 bash -c "source '${ROOT}/lib/hexis.sh'; log_info 'Step 4: Setting up disks'")" "▸ Step 4: Setting up disks"
+  it "without colour it is the [INFO] line it always was"
+  assert_eq "$(bash -c "source '${ROOT}/lib/hexis.sh'; log_info 'Step 4: Setting up disks'")" "[INFO]  Step 4: Setting up disks"
 fi
 
 if should_run "flags"; then

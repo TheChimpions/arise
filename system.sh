@@ -384,6 +384,12 @@ report_health() {
     [[ -n "$(health epoch)" ]] && line+="   (epoch $(health epoch), $(health epoch_pct)% through)"
     echo "  Leader slots:    ${line}"
   fi
+  return 0
+}
+
+# report_machine — the disks and the machine itself
+report_machine() {
+  local line pair part
   line=""
   for pair in "ledger|disk_ledger" "accounts|disk_accounts" "/|disk_root"; do
     part=$(disk_line "${pair%%|*}" "${pair#*|}")
@@ -401,7 +407,7 @@ report_health() {
     "")     ;;
     *)      line+="${line:+, }perch is not running" ;;
   esac
-  [[ -n "$line" ]] && echo "  Host:            ${line}"
+  [[ -n "$line" ]] && echo "  Machine:         ${line}"
   return 0
 }
 
@@ -629,22 +635,55 @@ describe_fd() {
   else echo "$(fact fd_release) staged, not running"; fi
 }
 
-echo ""
-echo "  Host:            ${SOL_HOST}"
-if [[ "$STATE" == "firedancer" ]]; then
-  echo "  Runs:            ${FD_FLAVOR_LABEL}"
-  echo "  Agave:           ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}, ${AGAVE_SERVICE}.service $(fact agave_active) (kept for going back)"
-else
-  # A Hexis host is named by its release; any other by the version that is running
-  RUNS_VERSION=""
-  [[ -z "$HEXIS_DIR" && -n "$AGAVE_VERSION" ]] && RUNS_VERSION=" ${AGAVE_VERSION}"
-  echo "  Runs:            ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}${RUNS_VERSION}, ${AGAVE_SERVICE}.service $(fact agave_active)"
-fi
-echo "  Firedancer:      $(describe_fd)"
-echo "  Newest releases: Hexis Agave ${NEW_AGAVE:-unknown}   Firedancer ${NEW_FD:-unknown}"
-report_health
-report_host
-echo ""
+# paint — colour for the report, when colour is on; otherwise the text goes
+# through untouched. It is applied to finished lines, so what the report says
+# is the same with and without it.
+paint() {
+  if ! $UI_COLOR; then cat; return 0; fi
+  local e=$'\033'
+  local b="${e}[1m" d="${e}[2m" g="${e}[32m" y="${e}[33m" r="${e}[31m" c="${e}[36m" n="${e}[0m"
+  sed -E \
+    -e "s/^(  Host: +)(.*)$/\\1${b}\\2${n}/" \
+    -e "s/^(  [A-Z][A-Za-z ]{1,15}:)/${c}\\1${n}/" \
+    -e "s/(caught up|this is the voting node|clock synchronised|perch is watching|nothing found)/${g}\\1${n}/g" \
+    -e "s/(Vote account:[^v]*)voting/\\1${g}voting${n}/" \
+    -e "s/(\\.service) active/\\1 ${g}active${n}/g" \
+    -e "s/(\\.service) (inactive|failed|activating|deactivating|unknown)/\\1 ${r}\\2${n}/g" \
+    -e "s/(DELINQUENT|clock NOT synchronised|[0-9]+ slots behind|perch is not running|not healthy yet)/${r}\\1${n}/g" \
+    -e "s/(not read —|this host is not the voting node|a reboot is pending|none found)/${y}\\1${n}/g" \
+    -e "s/((9[0-9]|100)% used)/${r}\\1${n}/g" \
+    -e "s/(8[0-9]% used)/${y}\\1${n}/g" \
+    -e "s/^(    )(!)(  )/\\1${y}\\2${n}\\3/" \
+    -e "s/^(       fix: )(.*)$/${d}\\1${n}\\2/" \
+    -e "s/^(    )(upgrade|hexis|firedancer|agave)( +)/\\1${b}${g}\\2${n}\\3/" \
+    -e "s/^( +)([^ ]*system\\.sh .*)$/\\1${c}\\2${n}/" \
+    -e "s/^( +runs: .*)$/${d}\\1${n}/"
+}
+
+# The report, in three parts: the validator, the machine under it, and what
+# has been released since.
+print_report() {
+  echo ""
+  echo "  Host:            ${SOL_HOST}${HOST_ALIAS:+  (${HOST_ALIAS})}"
+  if [[ "$STATE" == "firedancer" ]]; then
+    echo "  Runs:            ${FD_FLAVOR_LABEL}"
+    echo "  Agave:           ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}, ${AGAVE_SERVICE}.service $(fact agave_active) (kept for going back)"
+  else
+    # A Hexis host is named by its release; any other by the version that is running
+    local runs_version=""
+    [[ -z "$HEXIS_DIR" && -n "$AGAVE_VERSION" ]] && runs_version=" ${AGAVE_VERSION}"
+    echo "  Runs:            ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}${runs_version}, ${AGAVE_SERVICE}.service $(fact agave_active)"
+  fi
+  echo "  Firedancer:      $(describe_fd)"
+  report_health
+  echo ""
+  report_machine
+  report_host
+  echo ""
+  echo "  Newest releases: Hexis Agave ${NEW_AGAVE:-unknown}   Firedancer ${NEW_FD:-unknown}"
+  echo ""
+}
+print_report | paint
 
 # The arise.sh command for what the goals above do not cover. It applies on
 # any cluster, so it is shown on a testnet host too.
@@ -665,10 +704,11 @@ report_arise_hint() {
 
 if [[ -z "$GOAL" ]] && $NOT_MAINNET; then
   route upgrade
-  echo "  From here:       nothing — ${NOTE}"
-  echo ""
-  report_arise_hint
-  echo ""
+  { echo "  From here:       nothing — ${NOTE}"
+    echo ""
+    report_arise_hint
+    echo ""
+  } | paint
   exit 0
 fi
 
@@ -687,14 +727,14 @@ describe() {
   esac
 }
 
-MENU=()
-if [[ -z "$GOAL" ]]; then
+# print_moves — what can be done from here, each as this script with the goal
+print_moves() {
+  local g
   echo "  From here:"
   for g in upgrade hexis firedancer agave; do
     route "$g"
     [[ -z "$CMD" ]] && continue
     describe
-    MENU+=("$g")
     # What the move does, then the command for it: this script with the goal.
     # What that hands over to is shown only when asked for with --print.
     printf '    %-11s %s\n' "$g" "$DESC"
@@ -716,16 +756,26 @@ if [[ -z "$GOAL" ]]; then
     echo "  Here that installs the client beside Firedancer; 'agave' above then switches to it."
   fi
   echo ""
+  return 0
+}
+
+MENU=()
+if [[ -z "$GOAL" ]]; then
+  for g in upgrade hexis firedancer agave; do
+    route "$g"
+    [[ -n "$CMD" ]] && MENU+=("$g")
+  done
+  print_moves | paint
   # At a terminal: ask which move to make, and carry on with it
   if [[ ${#MENU[@]} -eq 0 ]] || $PRINT_ONLY || ! hexis_can_prompt; then
     exit 0
   fi
-  echo "  What do you want to do?"
+  echo -e "  ${BOLD}What do you want to do?${NC}"
   i=0
   for g in "${MENU[@]}"; do
     i=$((i + 1))
     route "$g"; describe
-    printf '    %d) %-11s %s\n' "$i" "$g" "$DESC"
+    printf '    %b%d)%b %-11s %s\n' "$BOLD" "$i" "$NC" "$g" "$DESC"
   done
   echo "    q) nothing — leave the host as it is"
   IFS= read -rp "  Choice [q]: " choice || choice=""
