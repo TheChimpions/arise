@@ -71,8 +71,29 @@ What is different from the Concorde, which the rest of this page describes:
   turn it off, as on the Concorde, so `cutover` treats both the same way.
 - **The release name** is the version the binary reports, or `build-<checksum>` when that
   is not a plain version. It is the directory under `/home/sol/firedancer/releases/`.
-- **`system.sh upgrade`** prints the command and runs nothing: there is no release for it
-  to fetch.
+- **`system.sh upgrade`** asks for the binary you built: there is no release for it to fetch.
+
+### Between the Concorde and vanilla Firedancer
+
+A host that runs one can be moved to the other with one restart, by `upgrade`:
+
+```bash
+# Concorde -> vanilla (or: ./system.sh vanilla --host <ip> ...)
+./reawaken.sh upgrade --host <ip> --ssh-key ~/.ssh/<key> --vanilla --fd-binary ./firedancer
+
+# vanilla -> Concorde (or: ./system.sh firedancer --host <ip> ...)
+./reawaken.sh upgrade --host <ip> --ssh-key ~/.ssh/<key> --fd-tag 'v26.10.8+concorde.4'
+```
+
+- **The binary and the config change together.** One Firedancer's config does not start the other's binary. The new config is shown as a diff; if you decline it, the binary is put back as well and nothing has changed.
+- **To vanilla:** the firewall rules that let Hexis reach Control and metrics are removed, metrics move to `127.0.0.1`, and perch is pointed there. The Control rules are left when the Agave client behind Firedancer is the Hexis one, which uses the same port. The arb signer stays at `/home/sol/firedancer/arb-signer.json`, unused. Tell Hexis the host no longer runs the arb.
+- **To the Concorde:** mainnet only. The arb signer is the one left on the host, the Hexis Agave client's, or the one you pass (`--hexis-signer`, `--generate-signer`). The Hexis firewall rules are added again. With a Hexis binary given as a file instead of a tag, add `--concorde`: without it a vanilla host treats `--fd-binary` as a vanilla upgrade.
+- **`upgrade --previous` does not undo this.** It swaps the binary only. The way back is the same move in the other direction.
+- **The restart window** is the upgrade one: 20 minutes with no leader slot, and the snapshot is fetched first.
+
+Behind a plain Agave `validator.sh`, which names no Block Engine, `stage` and `upgrade` on a host that already has a Firedancer config carry over what that config says: its Block Engine and commission, or none.
+
+Neither direction has been run on a real host yet. Use `--dry-run` first and read the plan and the config it prints.
 
 The config written is the same one the Concorde gets, minus its arb tables. It was checked
 key by key against the project's `v26.11.1`, and `stage` checks it with the binary's own

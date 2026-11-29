@@ -7,11 +7,14 @@
 #  ███████║   ██║   ███████║   ██║   ███████╗██║ ╚═╝ ██║
 #  ╚══════╝   ╚═╝   ╚══════╝   ╚═╝   ╚══════╝╚═╝     ╚═╝
 #
-# Look at a validator host and say which of the other scripts applies to it:
+# Look at a validator host, say what runs there, and move it to any of the
+# clients these scripts know: Jito, plain Agave, the Hexis Agave client,
+# Firedancer with the Hexis Concorde, or vanilla Firedancer. Each move is
+# handed to the script that owns it:
 #
-#   arise.sh    a server with no validator yet
+#   arise.sh    a server with no validator yet; Jito and plain Agave builds
 #   ascend.sh   install or upgrade the Hexis Agave client
-#   reawaken.sh   move to Firedancer, upgrade it, or go back to Agave
+#   reawaken.sh   move to Firedancer, upgrade it, change which Firedancer, or go back
 #
 #   system.sh --host <ip> --ssh-key <key>             what is there, what you can do
 #   system.sh <goal> --host <ip> --ssh-key <key>      run the step that gets you there
@@ -59,17 +62,22 @@ Without a goal: report what runs on the host and what can be done from there. At
 terminal it then asks which of those to do, and runs it. This is the only script you need
 to run for a host that has a validator: it hands each step to the script that owns it.
 
-Goals:
-  upgrade      Newest release of the client the host runs today
-  hexis        Onto the Hexis Agave client (from Jito or plain Agave)
-  firedancer   Onto Firedancer with the Hexis Concorde: stages it, and on the
-               next call, once it is staged, cuts over
-  agave        Back from Firedancer to the Agave client validator.sh describes
+Goals — each names the client the host should end up running:
+  upgrade      A newer release of the client the host runs today
+  jito         Onto Jito
+  agave        Onto plain Agave
+  hexis        Onto the Hexis Agave client
+  firedancer   Onto Firedancer with the Hexis Concorde
+  vanilla      Onto vanilla Firedancer, from a binary you built for the host
 
-Moving between Jito and Agave, leaving Hexis, or upgrading a Jito or Agave build
-is done by arise.sh: run it again with the flags the host was set up with, the
-new --client / --client-version, and --restart. It needs your keys, so it is not
-run from here.
+From an Agave-family client to either Firedancer is two steps: the goal stages it,
+and once it is staged the same goal cuts over. Between the two Firedancers, and
+back from Firedancer to the client it ran before, is one step.
+
+Jito and plain Agave are built on the host by arise.sh, which rewrites validator.sh
+from its flags. It is run from here with the flags it recorded on the host on its
+last run, and asks for your staked identity file. On a host where it has recorded
+nothing yet, the command is printed for you to complete and run yourself.
 
 Options:
   --host-key-fingerprint <fp>
@@ -89,7 +97,7 @@ EOF
 }
 
 case "${1:-}" in
-  upgrade|hexis|firedancer|agave) GOAL="$1"; shift ;;
+  upgrade|hexis|firedancer|vanilla|jito|agave) GOAL="$1"; shift ;;
 esac
 
 while [[ $# -gt 0 ]]; do
@@ -159,18 +167,11 @@ set_host_args() {
   fi
   [[ "$SOL_USER" != "sol" ]] && HOST_ARGS+=" --user ${SOL_USER}"
   [[ "$ADMIN_USER" != "monarch" ]] && HOST_ARGS+=" --admin-user ${ADMIN_USER}"
+  # arise.sh takes the same, apart from --user: it only knows the user 'sol'
+  ARISE_HOST_ARGS="${HOST_ARGS/ --user ${SOL_USER}/}"
   # The same, for this script: it also needs to know a unit that is not the default
   SYSTEM_ARGS="$HOST_ARGS"
   [[ "$AGAVE_SERVICE" != "sol" ]] && SYSTEM_ARGS+=" --agave-service ${AGAVE_SERVICE}"
-  # What arise.sh needs to change the client or version of a host it set up:
-  # the flags it recorded there on its last run, or the ones to fill in.
-  if [[ -n "${ARISE_RECORDED:-}" ]]; then
-    ARISE_HINT="./arise.sh ${HOST_ARGS} --identity <staked_identity.json> ${ARISE_RECORDED} --restart"
-  else
-    # Nothing recorded: the vote account and the cluster are in validator.sh,
-    # and are filled in when they were read from it
-    ARISE_HINT="./arise.sh ${HOST_ARGS} --identity <staked_identity.json> --vote-account ${VOTE_PUBKEY:-<pubkey>} --network ${HOST_NETWORK:-<net>} --client <jito|agave> --client-version <tag> --restart"
-  fi
   return 0
 }
 set_host_args
@@ -261,6 +262,7 @@ echo \"fd_enabled=\$(systemctl is-enabled firedancer 2>/dev/null)\"
 echo \"fd_release=\$(readlink ${FD_DIR}/firedancer 2>/dev/null | sed -e 's|^releases/||' -e 's|/firedancer\$||')\"
 echo \"fd_config=\$(test -f ${FD_DIR}/config.toml && echo yes || echo no)\"
 echo \"fd_arb=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[arb\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
+echo \"fd_signer=\$(test -e ${FD_DIR}/arb-signer.json && echo yes || echo no)\"
 echo \"fd_previous=\$(cat ${FD_DIR}/.previous-release 2>/dev/null)\"
 echo \"jag_snap=\$(ss -lnt 2>/dev/null | grep -q ':18899 ' && echo up || echo down)\"
 echo \"perch_local=\$($(perch_local_rpc_dead_cmd "$SOL_USER"))\"
@@ -493,7 +495,6 @@ report_host() {
 FD_IS_VANILLA=false
 [[ "$(fact fd_config)" == "yes" && "$(fact fd_arb)" == "no" ]] && FD_IS_VANILLA=true
 $FD_IS_VANILLA && FD_FLAVOR_LABEL="$FD_VANILLA_LABEL"
-VANILLA_UPGRADE_HINT="vanilla Firedancer has no prebuilt releases: build the new tag for this host, then ./reawaken.sh upgrade ${HOST_ARGS} --fd-binary <path>"
 
 case "$SOURCE" in
   hexis) SOURCE_LABEL="Hexis Agave" ;;
@@ -526,21 +527,72 @@ fi
 # ---------------------------------------------------------------------------
 # Routing: goal -> the one command that moves this host towards it
 # ---------------------------------------------------------------------------
-# Sets CMD (empty when there is nothing to run) and NOTE (why, or what follows).
+# Sets CMD (empty when there is nothing to run), NOTE (why, or what follows),
+# NEED (what the command still needs from you: fd-binary, identity, signer,
+# block-engine) and ARISE_BLOCKED (the move is arise.sh's and cannot be run
+# from here yet).
+ALL_GOALS="upgrade hexis firedancer vanilla jito agave"
+pass_has() { local a; for a in ${PASS[@]+"${PASS[@]}"}; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
+client_label() {
+  case "$1" in
+    hexis) echo "Hexis Agave" ;;
+    jito)  echo "Jito" ;;
+    *)     echo "plain Agave" ;;
+  esac
+}
+
+# arise_route <client> — the move is arise.sh's: it builds Jito and plain Agave
+# on the host and rewrites validator.sh from its flags. Run from here only with
+# the flags it recorded on the host; guessed ones would set the host up anew.
+arise_route() {
+  if [[ "$SOL_USER" != "sol" ]]; then
+    NOTE="arise.sh does this, and it only knows the validator user 'sol'"
+  elif [[ -z "$ARISE_RECORDED" ]]; then
+    ARISE_BLOCKED=true
+    ARISE_CLIENT="$1"
+    NOTE="arise.sh does this, and it has recorded no flags on this host yet"
+  else
+    CMD="./arise.sh ${ARISE_HOST_ARGS} $(arise_flags_for "$ARISE_RECORDED" "$1" "$TAG") --restart"
+    NEED="identity"
+    NOTE="with the flags arise.sh recorded on this host${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})}. Credentials and files on your machine are not among them: add any you used after '--'"
+  fi
+}
+
+# The arise.sh command for a host with nothing recorded: what could be read
+# from validator.sh is filled in, the rest is for the operator.
+arise_blocked_cmd() {
+  printf './arise.sh %s --identity <staked_identity.json> --vote-account %s --network %s --client %s --client-version %s --restart' \
+    "$ARISE_HOST_ARGS" "${VOTE_PUBKEY:-<pubkey>}" "${HOST_NETWORK:-<net>}" "$1" "${TAG:-<tag>}"
+}
+
 route() {
-  CMD=""; NOTE=""
-  local fd_staged="no"
-  if $NOT_MAINNET && [[ "$1" != "agave" ]]; then
+  CMD=""; NOTE=""; NEED=""; ARISE_BLOCKED=false; ARISE_CLIENT=""
+  ROUTED="$1"
+  local fd_staged="" unfinished=false want other
+  if $NOT_MAINNET && [[ "$1" == "hexis" || "$1" == "firedancer" ]]; then
     NOTE="the Hexis builds are mainnet only, and this validator is on another cluster (genesis ${CLUSTER_GENESIS:0:8}…)"
     return 0
   fi
-  [[ -n "$(fact fd_release)" && "$(fact fd_config)" == "yes" ]] && fd_staged="yes"
+  # Which Firedancer is in ${FD_DIR}, when one is
+  if [[ -n "$(fact fd_release)" && "$(fact fd_config)" == "yes" ]]; then
+    fd_staged="concorde"
+    $FD_IS_VANILLA && fd_staged="vanilla"
+  fi
+  # A cutover that needed a reboot for huge pages: Firedancer came up by itself
+  # and the last steps (jag-snap, perch's endpoints) are still to do.
+  if [[ "$STATE" == "firedancer" && "$(fact fd_active)" == "active" ]] \
+     && [[ "$(fact jag_snap)" == "up" || "$(fact perch_local)" == "yes" ]]; then
+    unfinished=true
+  fi
 
   case "$1" in
     upgrade)
       case "$STATE" in
         firedancer)
-          if $FD_IS_VANILLA && [[ -z "$TAG" ]]; then NOTE="$VANILLA_UPGRADE_HINT"
+          if $FD_IS_VANILLA && [[ -n "$TAG" ]]; then
+            NOTE="vanilla Firedancer has no releases to name with --tag: it is upgraded from a binary you built. For a Hexis release the goal is 'firedancer'"
+          elif $FD_IS_VANILLA; then
+            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; NEED="fd-binary"
           elif [[ -z "$NEW_FD" ]]; then NOTE="could not read the release list — pass --tag"
           elif [[ "$NEW_FD" == "$(fact fd_release)" ]]; then NOTE="already on ${NEW_FD}"
           else CMD="./reawaken.sh upgrade ${HOST_ARGS} --fd-tag '${NEW_FD}'"; fi ;;
@@ -548,41 +600,80 @@ route() {
           if [[ -z "$NEW_AGAVE" ]]; then NOTE="could not read the release list — pass --tag"
           elif [[ "$NEW_AGAVE" == "$(fact agave_release)" ]]; then NOTE="already on ${NEW_AGAVE}"
           else CMD="./ascend.sh upgrade ${HOST_ARGS} --hexis-tag '${NEW_AGAVE}' --restart"; fi ;;
-        *) NOTE="${SOURCE_LABEL} is built on the host, so arise.sh upgrades it: run it again with the flags the host was set up with, plus --client-version <tag> --restart" ;;
+        *) arise_route "$SOURCE" ;;
       esac ;;
     hexis)
       case "$STATE" in
-        hexis)      NOTE="already runs the Hexis Agave client (goal: upgrade)" ;;
-        firedancer) NOTE="runs Firedancer — 'agave' goes back to the Agave client it ran before" ;;
+        hexis) NOTE="already runs the Hexis Agave client (goal: upgrade)" ;;
+        firedancer)
+          if [[ "$SOURCE" == "hexis" ]]; then CMD="./reawaken.sh rollback ${HOST_ARGS}"
+          else NOTE="runs Firedancer with ${SOURCE_LABEL} behind it: go back to that first (goal: ${SOURCE}), then 'hexis'"; fi ;;
         *)
           if [[ -z "$NEW_AGAVE" ]]; then NOTE="could not read the release list — pass --tag"
           else CMD="./ascend.sh migrate ${HOST_ARGS} --hexis-tag '${NEW_AGAVE}' --restart"; NOTE="pass the Hexis signer after '--': -- --hexis-signer <signing_key.json>"; fi ;;
       esac ;;
-    firedancer)
-      if [[ "$STATE" == "firedancer" && "$(fact fd_active)" == "active" ]] \
-         && [[ "$(fact jag_snap)" == "up" || "$(fact perch_local)" == "yes" ]]; then
-        # A cutover that needed a reboot for huge pages: Firedancer came up by
-        # itself and the last steps (jag-snap, perch's endpoints) are still to do.
-        CMD="./reawaken.sh cutover ${HOST_ARGS}"
-        NOTE="Firedancer is running; this finishes the cutover (jag-snap and perch still point at Agave's RPC)"
+    firedancer|vanilla)
+      want="concorde"; other="vanilla"
+      [[ "$1" == "vanilla" ]] && { want="vanilla"; other="firedancer"; }
+      if [[ "$STATE" == "firedancer" && "$fd_staged" == "$want" ]]; then
+        if $unfinished; then
+          CMD="./reawaken.sh cutover ${HOST_ARGS}"
+          NOTE="Firedancer is running; this finishes the cutover (jag-snap and perch still point at Agave's RPC)"
+        else
+          NOTE="already runs ${FD_FLAVOR_LABEL} (goal: upgrade)"
+        fi
       elif [[ "$STATE" == "firedancer" ]]; then
-        NOTE="already runs Firedancer (goal: upgrade)"
-      elif [[ "$fd_staged" == "yes" ]]; then
+        # The other Firedancer runs here: one restart moves between the two
+        if $unfinished; then
+          NOTE="the cutover to ${FD_FLAVOR_LABEL} is not finished: finish it first (goal: ${other})"
+        elif [[ "$want" == "vanilla" ]]; then
+          CMD="./reawaken.sh upgrade ${HOST_ARGS} --vanilla"; NEED="fd-binary"
+        elif [[ -z "$NEW_FD" ]]; then
+          NOTE="could not read the Hexis release list — pass --tag"
+        else
+          CMD="./reawaken.sh upgrade ${HOST_ARGS} --fd-tag '${NEW_FD}'"
+        fi
+      elif [[ "$fd_staged" == "$want" ]]; then
         CMD="./reawaken.sh cutover ${HOST_ARGS}"
         NOTE="$(fact fd_release) is staged; this stops ${SOURCE_LABEL} and starts it"
+      elif [[ "$want" == "vanilla" ]]; then
+        CMD="./reawaken.sh stage ${HOST_ARGS} --vanilla"; NEED="fd-binary"
+        NOTE="stages only; run the same goal again to cut over"
       elif [[ -z "$NEW_FD" ]]; then
-        NOTE="could not read the Hexis release list — pass --tag. For vanilla Firedancer, build it and run: ./reawaken.sh stage ${HOST_ARGS} --vanilla --fd-binary <path>"
+        NOTE="could not read the Hexis release list — pass --tag"
       else
         CMD="./reawaken.sh stage ${HOST_ARGS} --fd-tag '${NEW_FD}'"
         NOTE="stages only; run the same goal again to cut over"
+      fi
+      # The Concorde signs its arb with a keypair: the one already on the host,
+      # the Hexis Agave client's, or one to be given
+      if [[ "$want" == "concorde" && "$CMD" == *"--fd-tag"* && "$(fact fd_signer)" != "yes" && "$SOURCE" != "hexis" ]]; then
+        NEED+="${NEED:+ }signer"
       fi ;;
-    agave)
-      if [[ "$STATE" == "firedancer" ]]; then
+    jito|agave)
+      if [[ "$STATE" == "firedancer" && "$SOURCE" == "$1" ]]; then
         CMD="./reawaken.sh rollback ${HOST_ARGS}"
+      elif [[ "$STATE" == "$1" ]]; then
+        NOTE="already runs ${SOURCE_LABEL} (goal: upgrade)"
       else
-        NOTE="already runs ${SOURCE_LABEL}"
+        arise_route "$1"
       fi ;;
   esac
+  # A plain Agave validator.sh names no Block Engine, and the first Firedancer
+  # config on a host has nowhere else to take one from
+  if [[ "$CMD" == *"reawaken.sh stage"* && "$SOURCE" == "agave" && "$(fact fd_config)" != "yes" ]]; then
+    NEED+="${NEED:+ }block-engine"
+  fi
+  return 0
+}
+
+# show_cmd — CMD as it is printed: with a placeholder for what it still needs
+# from you. The placeholders never reach the command that is run.
+show_cmd() {
+  local c="$CMD"
+  [[ " $NEED " == *" fd-binary "* ]] && ! pass_has --fd-binary && c+=" --fd-binary <path>"
+  [[ " $NEED " == *" identity "* ]] && ! pass_has --identity && c+=" --identity <staked_identity.json>"
+  printf '%s' "$c"
 }
 
 # ---------------------------------------------------------------------------
@@ -685,84 +776,88 @@ print_report() {
 }
 print_report | paint
 
-# The arise.sh command for what the goals above do not cover. It applies on
-# any cluster, so it is shown on a testnet host too. It is detail, not a next
-# step, so it is shown only when the commands are asked for with --print.
-report_arise_hint() {
-  $PRINT_ONLY || return 0
-  if [[ -n "$ARISE_RECORDED" ]]; then
-    echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with the"
-    echo "  flags of its last run here${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})} and --client / --client-version changed:"
-    echo "    ${ARISE_HINT}"
-    echo "  Credentials and local files (--hexis-binary, --fd-binary, ...) are not recorded: add back any you used."
-  else
-    echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with"
-    echo "  the flags this host was set up with:"
-    echo "    ${ARISE_HINT}"
-    echo "  (arise.sh records them on the host from its next run on, and they are then shown here.)"
-  fi
-  if [[ "$STATE" == "firedancer" ]]; then
-    echo "  Here that installs the client beside Firedancer; 'agave' above then switches to it."
-  fi
-  echo ""
-  return 0
-}
-
-if [[ -z "$GOAL" ]] && $NOT_MAINNET; then
-  route upgrade
-  { echo "  From here:       nothing — ${NOTE}"
-    echo ""
-    report_arise_hint
-  } | paint
-  exit 0
-fi
-
 # describe — sets DESC: what the command in CMD does, in plain words
 describe() {
   DESC=""
   case "$CMD" in
     *"ascend.sh upgrade"*)    DESC="Upgrade the Hexis Agave client, $(fact agave_release) -> ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
     *"ascend.sh migrate"*)    DESC="Move from ${SOURCE_LABEL} onto the Hexis Agave client ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
-    *"reawaken.sh stage"*)    DESC="Move to Firedancer, step 1 of 2: put ${NEW_FD} on the host. Nothing is stopped or started" ;;
+    *"reawaken.sh stage"*)
+      if [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 1 of 2: put your build on the host. Nothing is stopped or started"
+      else DESC="Move to Firedancer, step 1 of 2: put ${NEW_FD} on the host. Nothing is stopped or started"; fi ;;
     *"reawaken.sh cutover"*)
       if [[ "$STATE" == "firedancer" ]]; then DESC="Finish the move to Firedancer: it is running, the last steps are still to do"
+      elif [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(fact fd_release)"
       else DESC="Move to Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(fact fd_release)"; fi ;;
-    *"reawaken.sh upgrade"*)  DESC="Upgrade Firedancer, $(fact fd_release) -> ${NEW_FD}. Restarts it" ;;
+    *"reawaken.sh upgrade"*)
+      case "$ROUTED" in
+        vanilla)    DESC="Switch from the Hexis Concorde to vanilla Firedancer, from a build of yours. Restarts Firedancer" ;;
+        firedancer) DESC="Switch from vanilla Firedancer to the Hexis Concorde, ${NEW_FD}. Restarts Firedancer" ;;
+        *)
+          if $FD_IS_VANILLA; then DESC="Upgrade vanilla Firedancer, $(fact fd_release) -> a newer build of yours. Restarts it"
+          else DESC="Upgrade Firedancer, $(fact fd_release) -> ${NEW_FD}. Restarts it"; fi ;;
+      esac ;;
     *"reawaken.sh rollback"*) DESC="Go back from Firedancer to ${SOURCE_LABEL}" ;;
+    *"arise.sh"*)
+      if [[ "$ROUTED" == "upgrade" ]]; then
+        DESC="Upgrade ${SOURCE_LABEL}: arise.sh builds ${TAG:-the release you pick} on the host and restarts onto it at a safe window"
+      elif [[ "$STATE" == "firedancer" ]]; then
+        DESC="Move from Firedancer to $(client_label "$ROUTED"): arise.sh installs it beside Firedancer, then Firedancer is stopped and it is started"
+      else
+        DESC="Move from ${SOURCE_LABEL} to $(client_label "$ROUTED"): arise.sh builds it on the host, rewrites validator.sh and restarts at a safe window"
+      fi ;;
   esac
 }
 
 # print_moves — what can be done from here, each as this script with the goal
 print_moves() {
-  local g
+  local g blocked=""
   echo "  From here:"
-  for g in upgrade hexis firedancer agave; do
+  for g in $ALL_GOALS; do
     route "$g"
-    [[ -z "$CMD" ]] && continue
+    if [[ -z "$CMD" ]]; then
+      $ARISE_BLOCKED && blocked+="${blocked:+ }${g}"
+      continue
+    fi
     describe
     # What the move does, then the command for it: this script with the goal.
     # What that hands over to is shown only when asked for with --print.
     printf '    %-11s %s\n' "$g" "$DESC"
     printf '    %-11s   %s %s %s\n' "" "$0" "$g" "$SYSTEM_ARGS"
-    $PRINT_ONLY && printf '    %-11s   runs: %s\n' "" "$CMD"
+    $PRINT_ONLY && printf '    %-11s   runs: %s\n' "" "$(show_cmd)"
     [[ -n "$NOTE" ]] && $PRINT_ONLY && printf '    %-11s   (%s)\n' "" "$NOTE"
   done
   route upgrade
   [[ -z "$CMD" && "$NOTE" == already* ]] && echo "    upgrade     nothing to do: ${NOTE}"
-  [[ -z "$CMD" && "$STATE" == "firedancer" ]] && $FD_IS_VANILLA && echo "    upgrade     ${VANILLA_UPGRADE_HINT}"
+  if [[ -n "$blocked" ]] && $PRINT_ONLY; then
+    # arise.sh's moves on a host where it has recorded nothing: the command, to
+    # be completed with the flags the host was set up with
+    for g in $blocked; do
+      route "$g"
+      printf '    %-11s %s\n' "$g" "by arise.sh, which has recorded no flags on this host yet. Complete this and run it yourself:"
+      printf '    %-11s   %s\n' "" "$(arise_blocked_cmd "$ARISE_CLIENT")"
+    done
+    echo "    (arise.sh rewrites validator.sh from its flags, so give it the ones this host was set up with."
+    echo "     It records them on the host from that run on, and these moves are then run from here.)"
+  elif [[ -n "$blocked" ]]; then
+    echo "    ${blocked// /, }: through arise.sh, which has recorded no flags on this host yet (--print shows the command)"
+  fi
+  if $NOT_MAINNET; then
+    route firedancer
+    echo "    hexis, firedancer: not here — ${NOTE}"
+  fi
   echo ""
   if [[ ${#MENU[@]} -gt 0 ]] && $PRINT_ONLY; then
     echo "  Each one asks before it stops or starts a validator, and uses the newest release"
     echo "  at the time it is run: add --tag <tag> to hold it to one."
     echo ""
   fi
-  report_arise_hint
   return 0
 }
 
 MENU=()
 if [[ -z "$GOAL" ]]; then
-  for g in upgrade hexis firedancer agave; do
+  for g in $ALL_GOALS; do
     route "$g"
     [[ -n "$CMD" ]] && MENU+=("$g")
   done
@@ -813,33 +908,130 @@ if [[ -z "$CMD" ]]; then
     log_info "Nothing to do for '${GOAL}': ${SOL_HOST} ${NOTE}"
     exit 0
   fi
+  if $ARISE_BLOCKED; then
+    log_warn "'${GOAL}' is arise.sh's to do, and it has recorded no flags on ${SOL_HOST} yet, so it is not run from here:"
+    log_warn "it rewrites validator.sh from its flags, and guessed ones would set the host up differently."
+    log_warn "Run it yourself, with the flags the host was set up with. What could be read from the host is filled in:"
+    echo ""
+    echo "  $(arise_blocked_cmd "$ARISE_CLIENT")"
+    echo ""
+    log_warn "It records its flags on the host from that run on, and this goal is then run from here."
+    exit 1
+  fi
   log_error "'${GOAL}' does not apply to ${SOL_HOST}: ${NOTE}"
   exit 1
 fi
 
 # What a move needs from you and was not given after '--' is asked for here,
 # so the script it is handed to does not stop for the lack of it.
-pass_has() { local a; for a in ${PASS[@]+"${PASS[@]}"}; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
-if [[ "$CMD" == *"ascend.sh migrate"* ]] && ! pass_has --hexis-signer && ! $PRINT_ONLY && hexis_can_prompt; then
-  echo "  The Hexis arb client signs with a keypair: the signing_key.json Hexis gave you."
+need() { [[ " $NEED " == *" $1 "* ]]; }
+# ask_file <flag> <what it is> — a file on this machine, asked for until one
+# that exists is named, and added to what is passed on. Nothing typed, or
+# nobody to ask: the move is not made.
+ask_file() {
+  local flag="$1" what="$2" path
+  pass_has "$flag" && return 0
+  $PRINT_ONLY && return 0
+  if ! hexis_can_prompt; then
+    log_error "'${GOAL}' needs ${what}: pass it after '--':  -- ${flag} <path>"
+    exit 1
+  fi
   while :; do
-    IFS= read -rp "  Path to it on this machine (Enter to have one made on the host): " signer || signer=""
-    [[ -z "$signer" ]] && break
-    signer="${signer/#\~\//$HOME/}"
-    if [[ -f "$signer" ]]; then PASS+=(--hexis-signer "$signer"); break; fi
-    echo "  No such file: ${signer}"
+    IFS= read -rp "  Path to ${what} (Enter to leave the host as it is): " path || path=""
+    if [[ -z "$path" ]]; then
+      echo ""
+      log_info "Nothing was changed."
+      exit 0
+    fi
+    path="${path/#\~\//$HOME/}"
+    if [[ -f "$path" ]]; then PASS+=("$flag" "$path"); break; fi
+    echo "  No such file: ${path}"
   done
   echo ""
+}
+
+if need fd-binary && ! pass_has --fd-binary && ! $PRINT_ONLY && hexis_can_prompt; then
+  echo "  Vanilla Firedancer is published as source only, so this takes a binary you built"
+  echo "  for this host's CPU (git checkout <tag>; ./deps.sh; make -j)."
+fi
+need fd-binary && ask_file --fd-binary "the vanilla Firedancer binary you built"
+if need identity && ! pass_has --identity && ! $PRINT_ONLY && hexis_can_prompt; then
+  echo "  arise.sh checks the identity on the host against yours before it changes anything."
+fi
+need identity && ask_file --identity "your staked_identity.json"
+
+if ! $PRINT_ONLY && hexis_can_prompt; then
+  if [[ "$CMD" == *"ascend.sh migrate"* ]] && ! pass_has --hexis-signer; then
+    echo "  The Hexis arb client signs with a keypair: the signing_key.json Hexis gave you."
+    while :; do
+      IFS= read -rp "  Path to it on this machine (Enter to have one made on the host): " signer || signer=""
+      [[ -z "$signer" ]] && break
+      signer="${signer/#\~\//$HOME/}"
+      if [[ -f "$signer" ]]; then PASS+=(--hexis-signer "$signer"); break; fi
+      echo "  No such file: ${signer}"
+    done
+    echo ""
+  fi
+  if need signer && ! pass_has --hexis-signer && ! pass_has --generate-signer; then
+    echo "  The Concorde signs its arb with a keypair: the signing_key.json Hexis gave you."
+    while :; do
+      IFS= read -rp "  Path to it on this machine (Enter to have one made on the host): " signer || signer=""
+      if [[ -z "$signer" ]]; then PASS+=(--generate-signer); break; fi
+      signer="${signer/#\~\//$HOME/}"
+      if [[ -f "$signer" ]]; then PASS+=(--hexis-signer "$signer"); break; fi
+      echo "  No such file: ${signer}"
+    done
+    echo ""
+  fi
+  if need block-engine && ! pass_has --block-engine-url && ! pass_has --no-block-engine; then
+    echo "  ${SOURCE_LABEL} takes no Jito bundles, so validator.sh names no Block Engine for Firedancer to use."
+    while :; do
+      IFS= read -rp "  Block Engine URL for the region closest to this host (Enter for no bundles): " be_url || be_url=""
+      if [[ -z "$be_url" ]]; then PASS+=(--no-block-engine); break; fi
+      if [[ ! "$be_url" =~ ^https?://[A-Za-z0-9._/:-]+$ ]]; then echo "  Not a URL: ${be_url}"; continue; fi
+      PASS+=(--block-engine-url "$be_url")
+      while ! pass_has --commission-bps; do
+        if ! IFS= read -rp "  Jito tip commission in basis points (500 = 5%): " be_bps; then
+          # Nobody is answering any more: the move is not made on half an answer
+          echo ""
+          log_info "Nothing was changed."
+          exit 0
+        fi
+        if [[ "$be_bps" =~ ^[0-9]{1,5}$ ]]; then PASS+=(--commission-bps "$be_bps"); else echo "  A number, e.g. 500"; fi
+      done
+      break
+    done
+    echo ""
+  fi
 fi
 
-[[ ${#PASS[@]} -gt 0 ]] && CMD+="$(printf ' %q' "${PASS[@]}")"
+SHOWN=$(show_cmd)
+[[ ${#PASS[@]} -gt 0 ]] && { CMD+="$(printf ' %q' "${PASS[@]}")"; SHOWN+="$(printf ' %q' "${PASS[@]}")"; }
 describe
 [[ -n "$DESC" ]] && log_info "${GOAL}: ${DESC}"
 if $PRINT_ONLY; then
   [[ -n "$NOTE" ]] && log_info "$NOTE"
-  log_info "Would run: ${CMD}"
+  log_info "Would run: ${SHOWN}"
   exit 0
 fi
+
+if [[ "$CMD" == *"arise.sh"* ]]; then
+  # arise.sh does not ask before it restarts an Agave-family validator, so it
+  # is asked here, with the command in front of the operator.
+  log_warn "arise.sh sets ${SOL_HOST} up again from the flags it recorded there${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})}: it rewrites"
+  log_warn "validator.sh, and restarts the validator when a window with no leader slot comes."
+  log_warn "Not recorded, so add after '--' any you used: credentials, --metrics-config, files on this machine."
+  echo "  ${CMD}"
+  if hexis_can_prompt; then
+    IFS= read -rp "  Run it? [y/N]: " answer || answer=""
+    echo ""
+    if [[ "$answer" != "y" && "$answer" != "Y" && "$answer" != "yes" ]]; then
+      log_info "Nothing was changed."
+      exit 0
+    fi
+  fi
+fi
+
 log_info "Running: ${CMD}"
 echo ""
 cd "$ROOT"
@@ -878,7 +1070,7 @@ if $STAGED_NOW && ! pass_has --dry-run; then
       exit 0
     fi
   fi
-  log_info "When you are ready:  $0 firedancer ${SYSTEM_ARGS}"
+  log_info "When you are ready:  $0 ${GOAL} ${SYSTEM_ARGS}"
   exit 0
 fi
 

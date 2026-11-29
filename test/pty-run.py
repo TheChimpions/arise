@@ -40,8 +40,18 @@ while alive and i < len(keys):
     os.write(fd, keys[i:i+step])
     i += step
     alive = drain(0.25)
-while alive:
+# A command still waiting for input after the keys are used up is stopped, so
+# that a test of it fails instead of never ending.
+deadline = time.time() + 20
+while alive and time.time() < deadline:
     alive = drain(0.3)
+if alive:
+    import signal
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    sys.stdout.buffer.write(out)
+    sys.stderr.write("pty-run: the command was still waiting for input after the keys ran out\n")
+    sys.exit(124)
 _, status = os.waitpid(pid, 0)
 sys.stdout.buffer.write(out)
 sys.exit(os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status >> 8)

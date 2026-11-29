@@ -171,6 +171,37 @@ arise_flags_command() {
   printf '%s' "$out"
 }
 
+# arise_flags_for <recorded flags on one line> <client> [version] — the same
+# flags for a run that sets the host up as <client>: the client, its version and
+# everything that belongs to another client (Hexis, Firedancer) are left out,
+# and the new client is put at the end. A repo given for the old client goes
+# too, unless the client stays the same. Without a version none is named, and
+# arise.sh lists the recent ones to choose from.
+arise_flags_for() {
+  local client="$2" version="${3:-}" out="" tok same=false drop_value=false
+  local toks=()
+  read -r -a toks <<<"$1"
+  local i
+  for ((i = 0; i < ${#toks[@]}; i++)); do
+    [[ "${toks[$i]}" == "--client" && "${toks[$((i + 1))]:-}" == "$client" ]] && same=true
+  done
+  for tok in ${toks[@]+"${toks[@]}"}; do
+    if $drop_value; then
+      drop_value=false
+      [[ "$tok" != --* ]] && continue
+    fi
+    case "$tok" in
+      --client|--client-version|--fd-tag|--fd-asset|--hexis-*) drop_value=true; continue ;;
+      --client-repo) if ! $same; then drop_value=true; continue; fi ;;
+      --hexis|--fd-vanilla|--build-client) continue ;;
+    esac
+    out+="${out:+ }${tok}"
+  done
+  out+="${out:+ }--client ${client}"
+  [[ -n "$version" ]] && out+=" --client-version ${version}"
+  printf '%s' "$out"
+}
+
 # arise_flags_date <content of the flags file> — when it was written, or nothing
 arise_flags_date() {
   sed -n 's/^# recorded \([0-9A-Za-z: +-]\{1,40\}\)$/\1/p' <<<"$1" | head -1

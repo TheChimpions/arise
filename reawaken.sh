@@ -18,7 +18,8 @@
 #   reawaken.sh rollback  Stop Firedancer and bring Agave back.
 #   reawaken.sh upgrade   On a host already running Firedancer: stage a newer release,
 #                       wait for a safe window and restart onto it. --previous
-#                       goes back to the release that ran before.
+#                       goes back to the release that ran before. Also how a host
+#                       moves between the Concorde and vanilla Firedancer.
 #   reawaken.sh unit      Rewrite firedancer.service and its pre-start snapshot
 #                       download on a host staged earlier. Restarts nothing.
 #   reawaken.sh status    Show which client is installed and running.
@@ -72,6 +73,7 @@ FD_BINARY=""
 FD_ASSET=""                  # picked from the host's CPU when empty
 FD_PREVIOUS=false
 FD_VANILLA=false            # --vanilla, or worked out from the config on the host
+FD_CONCORDE=false           # --concorde: the Concorde, on a host whose Firedancer is vanilla
 FD_DIR=""                    # defaults to /home/$SOL_USER/firedancer
 FD_USER=""                   # defaults to $SOL_USER — see usage
 FD_BASE=""                   # defaults to <agave ledger>/firedancer
@@ -113,6 +115,9 @@ Modes:
              with --fd-tag or --fd-binary exactly as 'stage' does, waits for a
              window with no leader slot, and restarts Firedancer onto it.
              With --previous it switches back to the release that ran before.
+             It also moves a host between the two Firedancers: --vanilla with
+             --fd-binary takes a Concorde host to vanilla Firedancer, and
+             --fd-tag takes a vanilla host to the Concorde.
   unit       For a host that already has Firedancer staged or running, set up
              by an older copy of these scripts. Rewrites firedancer.service and
              the pre-start snapshot download, and nothing else. Restarts
@@ -135,6 +140,9 @@ Binary (stage, upgrade):
                                 Hexis; metrics on 127.0.0.1; any cluster, not only
                                 mainnet. A host staged this way is recognised by its
                                 config afterwards, so later runs need not repeat it
+  --concorde                    The Hexis Concorde, on a host whose Firedancer is vanilla
+                                today. Only needed with --fd-binary: --fd-tag names a
+                                Hexis release and says the same
   --previous                    upgrade only: the release that was active before the
                                 current one, instead of a new one
   --fd-asset <name>             Build to take from the release. Default: picked from
@@ -225,6 +233,7 @@ while [[ $# -gt 0 ]]; do
     --fd-asset)         need_arg "$@"; FD_ASSET="$2"; shift 2 ;;
     --previous)         FD_PREVIOUS=true; shift ;;
     --vanilla)         FD_VANILLA=true; shift ;;
+    --concorde)         FD_CONCORDE=true; shift ;;
     --fd-dir)           need_arg "$@"; FD_DIR="$2"; shift 2 ;;
     --fd-user)          need_arg "$@"; FD_USER="$2"; shift 2 ;;
     --fd-base)          need_arg "$@"; FD_BASE="$2"; shift 2 ;;
@@ -301,6 +310,10 @@ FD_UNIT="/etc/systemd/system/firedancer.service"
 
 FD_PREVIOUS_FILE="${FD_DIR}/.previous-release"
 
+if $FD_VANILLA && $FD_CONCORDE; then
+  log_error "Pass either --vanilla or --concorde, not both"
+  exit 1
+fi
 if $FD_VANILLA; then
   if [[ -n "$FD_TAG" ]]; then
     log_error "--fd-tag names a Hexis release. Vanilla Firedancer has no prebuilt releases:"
@@ -553,7 +566,7 @@ esac
 # Which Firedancer this is about. --vanilla says so outright; otherwise a
 # config already on the host with no [arb] table is a vanilla one, unless a
 # Hexis release was named, which is how such a host is moved to the Concorde.
-if ! $FD_VANILLA && [[ "$(fact fd_config)" == "yes" && "$(fact fd_arb)" == "no" && -z "$FD_TAG" \
+if ! $FD_VANILLA && ! $FD_CONCORDE && [[ "$(fact fd_config)" == "yes" && "$(fact fd_arb)" == "no" && -z "$FD_TAG" \
       && -z "$FD_SIGNER" && -z "$FD_CONCORDE_TABLES" ]] && ! $FD_GENERATE_SIGNER; then
   FD_VANILLA=true
   log_info "${FD_CONFIG} has no [arb] table: this host has vanilla Firedancer, and is treated that way"
@@ -565,6 +578,26 @@ elif [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ -z
   command -v gh &>/dev/null || { log_error "This needs the gh CLI locally (the Concorde config tables), or --concorde-tables <path>. For vanilla Firedancer pass --vanilla"; exit 1; }
   gh auth status &>/dev/null || { log_error "gh is not authenticated — run 'gh auth login' with an account that can see ${HEXIS_REPO}"; exit 1; }
 fi
+
+# A host that has one Firedancer and is being given the other. The config of
+# one does not suit the binary of the other, so the two are replaced together
+# or not at all.
+FD_SWITCH=""
+FD_WAS_LABEL=""
+if [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ "$(fact fd_config)" == "yes" ]]; then
+  if $FD_VANILLA && [[ "$(fact fd_arb)" == "yes" ]]; then
+    FD_SWITCH="to-vanilla"; FD_WAS_LABEL="$FD_CONCORDE_LABEL"
+  elif ! $FD_VANILLA && [[ "$(fact fd_arb)" == "no" ]]; then
+    FD_SWITCH="to-concorde"; FD_WAS_LABEL="$FD_VANILLA_LABEL"
+  fi
+fi
+if [[ -n "$FD_SWITCH" && -z "$FD_TAG" && -z "$FD_BINARY" ]]; then
+  log_error "${SOL_HOST} has ${FD_WAS_LABEL}. Moving it to ${FD_FLAVOR_LABEL} needs that binary:"
+  if $FD_VANILLA; then log_error "  build vanilla Firedancer for this host and pass --fd-binary <path>"
+  else log_error "  pass --fd-tag <Hexis release>, or --fd-binary <path>"; fi
+  exit 1
+fi
+[[ -n "$FD_SWITCH" ]] && log_info "${FD_CONFIG} is ${FD_WAS_LABEL}'s: this moves the host to ${FD_FLAVOR_LABEL}"
 
 AGAVE_LEDGER=$(fd_vsh_flag "$VSH" "--ledger")
 # Agave keeps its snapshots in the ledger unless --snapshots says otherwise
@@ -1013,8 +1046,18 @@ fi
 # Waits for a window with the binary that is running — the new one may not read
 # the old one's shared memory — then restarts the unit and reports the result.
 fd_restart_onto() {
-  local old_release="$1" label="$2" wait_bin="$FD_BIN" wait_step="" log_step=""
+  local old_release="$1" label="$2" wait_bin="$FD_BIN" wait_step="" log_step="" perch_step="" back_hint
   [[ -n "$old_release" ]] && wait_bin="${FD_DIR}/releases/${old_release}/firedancer"
+  # --previous swaps the binary only. After a move between the two Firedancers
+  # the config changed with it, so the way back is the same move the other way.
+  back_hint="$0 upgrade --previous --host ${SSH_HOST} --ssh-key ${SSH_KEY}  puts the earlier release back"
+  case "$FD_SWITCH" in
+    to-vanilla)  back_hint="Back to the Concorde: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --fd-tag <Hexis release>" ;;
+    to-concorde) back_hint="Back to vanilla Firedancer: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --vanilla --fd-binary <path>" ;;
+  esac
+  # The metrics moved with the config (the public address for Hexis, loopback
+  # for vanilla), so perch is pointed at where they are now.
+  [[ -n "$FD_SWITCH" ]] && perch_step=$(perch_firedancer_on_cmd "$SOL_USER" "$FD_CONFIG")
 
   if $DRY_RUN; then
     fd_prefetch_snapshot ""
@@ -1023,6 +1066,7 @@ fd_restart_onto() {
     fi
     echo "[DRY RUN] perch maint restart ${PERCH_DEADLINE_FIREDANCER}, if the host runs perch"
     echo "[DRY RUN] systemctl restart firedancer (onto ${label})"
+    [[ -n "$FD_SWITCH" ]] && echo "[DRY RUN] point perch at where Firedancer's metrics are now, if the host runs perch ${PERCH_FIREDANCER_MIN} or newer"
     return 0
   fi
 
@@ -1034,7 +1078,7 @@ fd_restart_onto() {
   log_warn "still runs; if that cannot be done, the start downloads it (about an hour)."
   if ! confirm "Restart Firedancer on ${SOL_HOST}?"; then
     log_warn "Not restarted. ${label} is staged and is what the next start runs;"
-    log_warn "  $0 upgrade --previous puts the earlier release back."
+    log_warn "  ${back_hint}"
     return 0
   fi
 
@@ -1059,10 +1103,11 @@ systemctl reset-failed firedancer 2>/dev/null || true
 if ! systemctl restart firedancer; then
   echo "firedancer.service failed to start:"
   journalctl -u firedancer --no-pager -n 25
-  echo "Back to the release that ran before: $0 upgrade --previous --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+  echo "${back_hint}"
   exit 1
 fi
 echo "firedancer.service restarted"
+${perch_step}
 SCRIPT
 
   echo ""
@@ -1070,8 +1115,16 @@ SCRIPT
   log_info "upgrade complete — Firedancer is booting on ${label}"
   log_info "============================================"
   log_info "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo journalctl -u firedancer -f'"
-  log_info "Back to the release that ran before:"
-  log_info "  $0 upgrade --previous --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+  case "$FD_SWITCH" in
+    to-concorde)
+      log_info "Then check the Control port and tell Hexis it is up:"
+      log_info "  ${SSH_CMD} ${SOL_HOST} 'ss -lntp | grep ${FD_CONTROL_PORT}'"
+      log_info "The arb tiles start enabled — there is no arb-enable step on Firedancer." ;;
+    to-vanilla)
+      log_info "This host no longer runs the Hexis arb: tell Hexis."
+      [[ "$(fact fd_signer)" == "yes" ]] && log_info "The arb signer is still at ${FD_SIGNER_PATH} (root only). It is reused if the host goes back to the Concorde; remove it if it will not." ;;
+  esac
+  log_info "${back_hint}"
 }
 
 if [[ "$MODE" == "upgrade" ]]; then
@@ -1212,6 +1265,27 @@ fi
 
 # Block Engine
 FDC_BUNDLE_URL=""
+# A plain Agave validator.sh names no Block Engine. On a host that already has
+# a Firedancer config, what that config says is carried over, so an upgrade
+# does not have to be told again: its Block Engine and commission, or none.
+CFG_COMMISSION_BPS=""
+if ! $FD_NO_BLOCK_ENGINE && [[ -z "$FD_BUNDLE_URL" && "$(fact fd_config)" == "yes" ]] \
+   && [[ -z "$(fd_vsh_flag "$VSH" "--block-engine-url")" ]]; then
+  CFG_NOW=$(probe "cat ${FD_CONFIG}")
+  if [[ -n "$CFG_NOW" ]]; then
+    CFG_BUNDLE_URL=$(awk '/^[[:space:]]*\[/ { s = ($1 == "[tiles.bundle]") } s && $1 == "url" { gsub(/"/, "", $3); print $3; exit }' <<<"$CFG_NOW")
+    CFG_COMMISSION_BPS=$(awk '/^[[:space:]]*\[/ { s = ($1 == "[tiles.bundle]") } s && $1 == "commission_bps" { print $3; exit }' <<<"$CFG_NOW")
+    [[ "$CFG_BUNDLE_URL" =~ ^[A-Za-z0-9._/:,@+=%-]+$ ]] || CFG_BUNDLE_URL=""
+    [[ "$CFG_COMMISSION_BPS" =~ ^[0-9]{1,5}$ ]] || CFG_COMMISSION_BPS=""
+    if [[ -n "$CFG_BUNDLE_URL" ]]; then
+      FD_BUNDLE_URL="$CFG_BUNDLE_URL"
+      log_info "Block Engine: carried over from ${FD_CONFIG} (${VALIDATOR_SH} names none)"
+    else
+      FD_NO_BLOCK_ENGINE=true
+      log_info "Block Engine: none in ${FD_CONFIG} and none in ${VALIDATOR_SH} — staying without. --block-engine-url <url> adds one"
+    fi
+  fi
+fi
 if ! $FD_NO_BLOCK_ENGINE; then
   FDC_BUNDLE_URL="${FD_BUNDLE_URL:-$(fd_vsh_flag "$VSH" "--block-engine-url")}"
   reject_placeholder "--block-engine-url" "$FDC_BUNDLE_URL"
@@ -1234,6 +1308,7 @@ if ! $FD_NO_BLOCK_ENGINE; then
   FDC_TIP_DIST="${FDC_TIP_DIST:-$FD_TIP_DISTRIBUTION_PROGRAM}"
   FDC_TIP_AUTH="${FDC_TIP_AUTH:-$FD_TIP_DISTRIBUTION_AUTHORITY}"
   FDC_COMMISSION_BPS="${FD_COMMISSION_BPS:-$(fd_vsh_flag "$VSH" "--commission-bps")}"
+  FDC_COMMISSION_BPS="${FDC_COMMISSION_BPS:-$CFG_COMMISSION_BPS}"
   if [[ -z "$FDC_COMMISSION_BPS" ]]; then
     log_error "No Jito tip commission to carry over — pass --commission-bps <bps>"
     exit 1
@@ -1326,7 +1401,11 @@ fi
 # --- Plan ------------------------------------------------------------------
 echo ""
 if [[ "$MODE" == "upgrade" ]]; then
-  log_info "Plan for ${SOL_HOST} (Firedancer ${OLD_RELEASE} -> ${FD_TAG:-$(basename "$FD_BINARY")}; settings from ${VALIDATOR_SH}):"
+  if [[ -n "$FD_SWITCH" ]]; then
+    log_info "Plan for ${SOL_HOST} (${FD_WAS_LABEL} ${OLD_RELEASE} -> ${FD_FLAVOR_LABEL} ${FD_TAG:-$(basename "$FD_BINARY")}; settings from ${VALIDATOR_SH}):"
+  else
+    log_info "Plan for ${SOL_HOST} (Firedancer ${OLD_RELEASE} -> ${FD_TAG:-$(basename "$FD_BINARY")}; settings from ${VALIDATOR_SH}):"
+  fi
 else
   log_info "Plan for ${SOL_HOST} (${SOURCE_LABEL} -> $($FD_VANILLA && echo "$FD_VANILLA_LABEL" || echo "Firedancer with the Concorde")):"
 fi
@@ -1355,6 +1434,15 @@ fi
 if $FD_VANILLA; then
   log_info "  Metrics:        ${FDC_METRICS_ADDR}:${FD_METRICS_PORT}  (no firewall rule is added for it)"
   log_info "  Arb:            none — vanilla Firedancer. No signer, no Control port"
+  if [[ "$FD_SWITCH" == "to-vanilla" ]]; then
+    if [[ "$SOURCE" == "hexis" ]]; then
+      log_info "  Firewall:       the rule letting Hexis read the metrics is removed. Control port ${FD_CONTROL_PORT} stays"
+      log_info "                  open to Hexis: the Hexis Agave client behind Firedancer uses it too"
+    else
+      log_info "  Firewall:       the rules letting Hexis reach Control ${FD_CONTROL_PORT} and metrics ${FD_METRICS_PORT} are removed"
+    fi
+    [[ "$(fact fd_signer)" == "yes" ]] && log_info "  Arb signer:     ${FD_SIGNER_PATH} is left where it is, unused"
+  fi
 else
   log_info "  Metrics:        ${FDC_METRICS_ADDR}:${FD_METRICS_PORT}  (open to ${FD_METRICS_ALLOW})"
   log_info "  Control:        port ${FD_CONTROL_PORT}  (open to ${FD_CONTROL_ALLOW})"
@@ -1411,6 +1499,27 @@ if [[ -n "$FD_TAG" ]]; then
   FD_BINARY=$(fd_download "$FD_TAG" "$FD_ASSET" "$DL_DIR") || exit 1
 fi
 
+# put_binary_back — after a release was staged and what follows did not go
+# through: point ${FD_BIN} at the release it had, so the binary and the config
+# on the host still belong together. Does nothing when no release was there.
+STAGED_RELEASE=""
+WAS_RELEASE="$(fact fd_release)"
+WAS_PREVIOUS=$(probe "cat ${FD_PREVIOUS_FILE} 2>/dev/null")
+put_binary_back() {
+  [[ -n "$STAGED_RELEASE" && -n "$WAS_RELEASE" && "$WAS_RELEASE" != "$STAGED_RELEASE" ]] || return 0
+  [[ "$WAS_RELEASE" =~ $RE_RELEASE_TAG ]] || { log_warn "${FD_BIN} pointed at a release with an unexpected name (${WAS_RELEASE}) — not put back"; return 0; }
+  local previous_step="rm -f ${FD_PREVIOUS_FILE}"
+  [[ "$WAS_PREVIOUS" =~ $RE_RELEASE_TAG ]] && previous_step="echo \"${WAS_PREVIOUS}\" > ${FD_PREVIOUS_FILE}"
+  sol_script <<SCRIPT
+set -e
+cd ${FD_DIR}
+ln -s "releases/${WAS_RELEASE}/firedancer" .firedancer.next
+mv -T .firedancer.next firedancer
+${previous_step}
+echo "active again: \$(readlink firedancer)"
+SCRIPT
+}
+
 if [[ -n "$FD_BINARY" ]]; then
   remote "mkdir -p ${FD_DIR}/releases && chmod 750 ${FD_DIR}"
   sol_write_file "${FD_DIR}/firedancer.incoming" 755 < "$FD_BINARY"
@@ -1438,6 +1547,7 @@ if [[ -n "$FD_BINARY" ]]; then
   # always a plain version, so fall back on a name made from the file's checksum.
   [[ "$RELEASE_NAME" =~ $RE_RELEASE_TAG ]] || RELEASE_NAME="build-$(sha256_local "$FD_BINARY" | cut -c1-12)"
   log_info "Staging ${RELEASE_NAME} (${NEW_VERSION})"
+  STAGED_RELEASE="$RELEASE_NAME"
 
   # Versioned directory plus an atomically renamed symlink, as ascend.sh does. A
   # running Firedancer keeps its open inode until it exits.
@@ -1505,6 +1615,7 @@ if ! grep -q "Total Memory Locked" <<<"$CHECK"; then
   log_error "Firedancer rejects the generated config — it has NOT been installed:"
   echo "${CHECK:-  (no output — the SSH connection may have dropped)}"
   log_error "Left for inspection at ${FD_CONFIG}.new"
+  put_binary_back
   exit 1
 fi
 while IFS= read -r line; do log_info "  $(sed -E 's/^ +//; s/ +/ /g' <<<"$line")"; done < <(grep -E "Total|Required" <<<"$CHECK")
@@ -1536,6 +1647,13 @@ if [[ "$(fact fd_config)" == "yes" ]]; then
     else
       remote "rm -f ${FD_CONFIG}.new"
       log_warn "Left ${FD_CONFIG} as it was"
+      if [[ -n "$FD_SWITCH" ]]; then
+        # The config that was kept is the other Firedancer's: the new binary
+        # would not start with it
+        put_binary_back
+        log_error "${FD_WAS_LABEL}'s config does not suit ${FD_FLAVOR_LABEL}, so the binary was put back too. Nothing was changed."
+        exit 1
+      fi
     fi
   fi
 else
@@ -1566,6 +1684,20 @@ for port in $FD_P2P_UDP_PORTS; do
   UFW_RULES+="ufw allow ${port}/udp >/dev/null
 "
 done
+if [[ "$FD_SWITCH" == "to-vanilla" ]]; then
+  # What staging the Concorde opened to Hexis. The Control rules stay when the
+  # Agave client behind Firedancer is the Hexis one: its Control is that port.
+  UFW_RULES+="ufw delete allow from ${FD_METRICS_ALLOW} to any port ${FD_METRICS_PORT} proto tcp >/dev/null 2>&1 || true
+"
+  UFW_SAYS+="; closed metrics ${FD_METRICS_PORT} to Hexis"
+  if [[ "$SOURCE" != "hexis" ]]; then
+    for src in $FD_CONTROL_ALLOW; do
+      UFW_RULES+="ufw delete allow from ${src} to any port ${FD_CONTROL_PORT} proto tcp >/dev/null 2>&1 || true
+"
+    done
+    UFW_SAYS+=" and Control ${FD_CONTROL_PORT}"
+  fi
+fi
 
 log_info "Installing firedancer.service (not enabled), log rotation and the firewall rules"
 root_script <<SCRIPT
@@ -1595,6 +1727,7 @@ if [[ "$MODE" == "upgrade" ]]; then
   if ! grep -q "Total Memory Locked" <<<"$CHECK"; then
     log_error "${FD_CONFIG} does not pass 'firedancer mem' with the new release — not restarting:"
     echo "$CHECK"
+    put_binary_back
     exit 1
   fi
   fd_restart_onto "$OLD_RELEASE" "$(probe "readlink ${FD_BIN}" | sed -e 's|^releases/||' -e 's|/firedancer$||')"

@@ -329,7 +329,7 @@ script that owns it:
 # What does this host run, and what can be done from here?
 ./system.sh --host <ip> --ssh-key ~/.ssh/<key>
 
-# Or name the goal straight away: upgrade | hexis | firedancer | agave
+# Or name the goal straight away: upgrade | jito | agave | hexis | firedancer | vanilla
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
 
@@ -340,16 +340,14 @@ nothing and only reports.
 
 It then stays with you through the move:
 
-- What a move needs and you did not give is asked for: the `hexis` goal asks for the
-  signer keypair's path, or Enter to have one made on the host.
-- Moving to Firedancer is two steps. When staging has worked it says so and asks whether
-  to cut over now; anything but `y` leaves the host staged, and `./system.sh firedancer`
-  picks it up later.
+- What a move needs and you did not give is asked for: the arb signer's path for `hexis` and `firedancer` (Enter has one made on the host), the binary you built for `vanilla`, your `staked_identity.json` for `jito` and `agave`, and the Block Engine for the first Firedancer on a plain Agave host. A file can also be given after `--`, e.g. `-- --fd-binary <path>`.
+- Moving from an Agave-family client to either Firedancer is two steps. When staging has worked it says so and asks whether to cut over now; anything but `y` leaves the host staged, and the same goal picks it up later.
+- Moving between the two Firedancers is one step and one restart.
 - A step that fails is reported with its exit status, nothing further is run, and you are
   pointed back at the report to see what state the host is in.
-- The scripts behind the goals still ask before they stop or start a validator.
+- Nothing stops or starts a validator without asking: `ascend.sh` and `reawaken.sh` ask themselves, and `system.sh` asks before it runs `arise.sh`, which does not.
 
-`--print` shows the `ascend.sh` or `reawaken.sh` command behind each move, the `--tag` note, and the `arise.sh` command for what the goals do not cover. With a goal it shows that goal's command without running it.
+`--print` shows the command behind each move, the `--tag` note, and, where `arise.sh` has recorded no flags yet, its command to complete. With a goal it shows that goal's command without running it.
 
 **Colour.** At a terminal the report is coloured: green for what is well, yellow for what
 wants a look (a pending reboot, a disk over 80%, a host check that found something), red
@@ -402,57 +400,50 @@ and uses the first that gets in and holds sudo. It says which one it found, and 
 command it prints or runs carries `--admin-user <name>`. An `--admin-user` you pass is
 used as given.
 
-**The flags the host was set up with.** `arise.sh` ends each run by writing its flags to
-`/home/sol/.arise-flags` (mode 600), and `system.sh --print` reads them back, so the `arise.sh`
-command it prints for a client or version change is the real one instead of one with
-placeholders. The report without `--print` leaves that command out. Never written: the Hexis credentials, `--metrics-config`, paths to files on
-your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`,
-`--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to
-one run (`--restart`, `--dry-run`, `--confirm-format`, the restart window). Add those back
-yourself. A release picked from the list and a commission typed at the prompt are
-recorded as if they had been flags. A host set up before this has no such file until
-`arise.sh` runs on it again; until then the printed command carries the vote account and
-the network read from `validator.sh`, and placeholders for the rest. The validator user owns the file, so `system.sh` takes only
-lines that are a plain flag and value, and prints the command without running it.
+**The flags the host was set up with.** Jito and plain Agave are built on the host by `arise.sh`, which rewrites `validator.sh` from its flags every time it runs. It ends each run by writing those flags to `/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back to run the `jito`, `agave` and (on a Jito or plain Agave host) `upgrade` goals with the same settings and only the client changed. Never written: the Hexis credentials, `--metrics-config`, paths to files on your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`, `--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to one run (`--restart`, `--dry-run`, `--confirm-format`, the restart window). Add any of those you used after `--`. A release picked from the list and a commission typed at the prompt are recorded as if they had been flags. The validator user owns the file, so `system.sh` takes only lines that are a plain flag and value.
+
+A host set up before this has no such file until `arise.sh` runs on it again. There `system.sh` does not run `arise.sh`: guessed flags would set the host up differently from how it is. It says so in one line, and with `--print`, or when you name the goal, it prints the command with the vote account and network read from `validator.sh` filled in, for you to complete and run once yourself. From that run on the goals work from `system.sh`.
 
 **Host checks.** The report also looks at a few things that are wrong whatever client
 runs, each with the command that fixes it: a `/` not owned by root, the validator user
 in the `docker` group or holding sudo, a firewall that is off, and keypair files other
 users can read. It reads them as the validator user and changes nothing.
 
-With a goal it runs that command through the script
-that owns it, which still asks before it stops or starts a validator:
+A goal names the client the host should end up running, and `system.sh` works out the step from what runs there now:
 
-| Goal | On a Jito / plain Agave host | On a Hexis Agave host | On a Firedancer host |
-|---|---|---|---|
-| `upgrade` | not available | `ascend.sh upgrade --restart` | `reawaken.sh upgrade` |
-| `hexis` | `ascend.sh migrate --restart` | already there | use `agave` |
-| `firedancer` | `reawaken.sh stage`, then `cutover` on the next call | same | already there, unless a cutover is unfinished: then `cutover` again |
-| `agave` | already there | already there | `reawaken.sh rollback` |
+| From ↓ / goal → | `jito` | `agave` | `hexis` | `firedancer` | `vanilla` |
+|---|---|---|---|---|---|
+| Jito | already there | `arise.sh` | `ascend.sh migrate` | stage, then cutover | stage, then cutover |
+| Plain Agave | `arise.sh` | already there | `ascend.sh migrate` | stage, then cutover | stage, then cutover |
+| Hexis Agave | `arise.sh` | `arise.sh` | already there | stage, then cutover | stage, then cutover |
+| Firedancer with the Hexis Concorde | back, or `arise.sh` | back, or `arise.sh` | back, or two steps | already there | `reawaken.sh upgrade --vanilla` |
+| Vanilla Firedancer | back, or `arise.sh` | back, or `arise.sh` | back, or two steps | `reawaken.sh upgrade --fd-tag` | already there |
+
+- **stage, then cutover** is `reawaken.sh stage` on the first call and `reawaken.sh cutover` once that Firedancer is staged. If the other Firedancer is what is staged, the goal stages the one you asked for instead of cutting over to the wrong one.
+- **back** is `reawaken.sh rollback`, when the goal is the Agave-family client kept behind Firedancer. For a different one, `arise.sh` installs it beside Firedancer and hands over to `rollback`. `hexis` from a Firedancer host with Jito or plain Agave behind it is two steps: go back first, then `hexis`.
+- **`arise.sh`** moves need its flags recorded on the host (see above). `system.sh` shows the command, asks for your identity file, and asks once more before running it, because `arise.sh` itself restarts an Agave-family validator at the next window without asking.
+- **`upgrade`** is the newest Hexis release on a Hexis Agave or Concorde host, a binary you built on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
 
 ```bash
 ./system.sh upgrade    --host <ip> --ssh-key ~/.ssh/<key>
 ./system.sh firedancer --host <ip> --ssh-key ~/.ssh/<key> --print        # show, do not run
+./system.sh vanilla    --host <ip> --ssh-key ~/.ssh/<key> -- --fd-binary ./firedancer
 ./system.sh upgrade    --host <ip> --ssh-key ~/.ssh/<key> -- --dry-run   # passed through
 ```
 
-`--tag` picks a release other than the newest. A server with no validator is pointed at
-`arise.sh`, which needs your keys and is never run from here.
+`--tag` picks a release other than the newest. A server with no validator is pointed at `arise.sh`, which needs your keys and choices and is not run from here.
 
-What it makes of each kind of host:
+The `agave` goal used to mean "back from Firedancer to whatever ran before". It now means plain Agave everywhere; on a Firedancer host the way back is the goal named after the client behind it (`jito`, `agave` or `hexis`), which the report shows.
 
-| The host runs | Reported as | Moves offered |
-|---|---|---|
-| Plain Agave, mainnet | plain Agave | `hexis`, `firedancer` |
-| Jito, mainnet | Jito | `hexis`, `firedancer` |
-| Hexis Agave | Hexis Agave and its release | `upgrade`, `firedancer` |
-| Firedancer with the Hexis Concorde, installed by `reawaken.sh` | that, plus the Agave client kept behind it | `upgrade`, `agave` |
-| Vanilla Firedancer, installed by `reawaken.sh --vanilla` | vanilla Firedancer, plus the Agave client kept behind it | `agave`. For `upgrade` it prints the command: there is no release to fetch, so you build the new tag and pass it with `--fd-binary` |
-| Any Agave client on testnet or devnet | the client | none from here: the Hexis builds are mainnet only. Vanilla Firedancer is staged with `reawaken.sh stage --vanilla` |
-| A Firedancer installed some other way (not in `/home/sol/firedancer`) | what its config says it is | none: reported and left alone |
+Other things it makes of a host:
 
-`system.sh` only ever fetches the Hexis builds. It does not upgrade a plain Agave or Jito
-validator in place (that is `arise.sh`), and it does not build vanilla Firedancer.
+| The host runs | What happens |
+|---|---|
+| Any client on testnet or devnet | `hexis` and `firedancer` are not offered: the Hexis builds are mainnet only. `vanilla`, `jito` and `agave` are |
+| A Firedancer installed some other way (not in `/home/sol/firedancer`) | reported as what its config says it is, and left alone |
+| A validator user other than `sol` | everything except the `arise.sh` moves, which only know `sol` |
+
+`system.sh` only ever fetches the Hexis builds. Vanilla Firedancer is yours to build, and Jito and plain Agave are built on the host by `arise.sh`.
 
 A cutover that needed a reboot (see [docs/firedancer.md](docs/firedancer.md#moving-to-firedancer-reawakensh)) leaves its last steps undone, because
 Firedancer comes up by itself after the reboot. `system.sh` sees that jag-snap is still
@@ -463,8 +454,8 @@ back to `cutover`, which then only does those steps.
 
 `arise.sh` describes what a host should be, so changing client is the same command
 with a different `--client`. Run it with the flags the host was set up with, the new
-client, and `--restart`. `./system.sh --host <ip> --ssh-key <key> --print` prints that command
-with the flags recorded on the host:
+client, and `--restart`. `./system.sh jito` and `./system.sh agave` do exactly this with the
+flags recorded on the host; by hand it is:
 
 ```bash
 # Jito -> Agave
@@ -489,6 +480,8 @@ the new setup. Without `--restart` the exact command is printed and nothing rest
 | Jito + Hexis | plain Jito or Agave | `arise.sh` without `--hexis`, with `--client-version <tag> --restart`. The arb flags go and the Control port is closed; `/home/sol/hexis` is left on disk |
 | Jito, Agave or Jito + Hexis | Firedancer | `reawaken.sh stage`, then `cutover` — or `arise.sh --client firedancer --fd-tag <tag> --restart`, which leaves the running `validator.sh` and unit alone, stages, and hands over to `cutover` |
 | Firedancer | the Agave-family client it ran before | `reawaken.sh rollback` |
+| Firedancer with the Hexis Concorde | vanilla Firedancer | `reawaken.sh upgrade --vanilla --fd-binary <path>`: one restart. The rules that let Hexis reach Control and metrics are removed; the arb signer is left on disk |
+| Vanilla Firedancer | Firedancer with the Hexis Concorde | `reawaken.sh upgrade --fd-tag <tag>`: one restart. Reuses an arb signer left on the host, else `--hexis-signer` or `--generate-signer` |
 | Firedancer | a different Agave-family client, or one at all on a host set up as Firedancer | `arise.sh --client <jito\|agave> --client-version <tag> --restart`. The client is installed beside Firedancer, `sol.service` is written but not enabled, and `--restart` hands over to `reawaken.sh rollback` |
 
 `reawaken.sh` asks before it stops anything, including when `arise.sh` hands over to it.
