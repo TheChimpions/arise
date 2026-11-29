@@ -2982,6 +2982,69 @@ group "client switch (arise.sh on a live host)"
   assert_contains "$(arise "${sw_base[@]}" --dry-run --restart)" "[DRY RUN] --restart: if a validator is running, would wait for a restart window"
 fi
 
+if should_run "select"; then
+group "the select list"
+  # A list drawn at a terminal cannot be driven through a pipe, so these run on
+  # a pseudo-terminal with the keys typed at it (test/pty-run.py).
+  cat > "$WORK/sel.sh" <<'SEL'
+source "$1/lib/hexis.sh"
+ui_select "Pick one" "alpha  first" "beta   second" "gamma  third"
+echo "CHOICE=$UI_CHOICE"
+SEL
+  sel() { python3 "$ROOT/test/pty-run.py" "$1" bash "$WORK/sel.sh" "$ROOT" | tr -d '\r' | grep -a -o 'CHOICE=-\{0,1\}[0-9]*'; }
+
+  it "Enter takes the line the list starts on"
+  assert_eq "$(sel '\r')" "CHOICE=0"
+  it "down moves to the next line"
+  assert_eq "$(sel '\e[B\r')" "CHOICE=1"
+  it "up from the first line goes round to the last"
+  assert_eq "$(sel '\e[A\r')" "CHOICE=2"
+  it "down from the last line goes round to the first"
+  assert_eq "$(sel '\e[B\e[B\e[B\r')" "CHOICE=0"
+  it "j and k move as the arrows do"
+  assert_eq "$(sel 'jjk\r')" "CHOICE=1"
+  it "a digit jumps to that line"
+  assert_eq "$(sel '3\r')" "CHOICE=2"
+  it "a digit past the end is ignored"
+  assert_eq "$(sel '9\r')" "CHOICE=0"
+  it "q leaves without choosing"
+  assert_eq "$(sel 'q')" "CHOICE=-1"
+  it "Esc leaves without choosing"
+  assert_eq "$(sel '\e')" "CHOICE=-1"
+  it "moving and then leaving still chooses nothing"
+  assert_eq "$(sel '\e[Bq')" "CHOICE=-1"
+  it "the cursor is put back when the list is done"
+  assert_contains "$(python3 "$ROOT/test/pty-run.py" '\r' bash "$WORK/sel.sh" "$ROOT")" $'\033[?25h'
+
+  # system.sh at a terminal, with the scripts behind the goals stood in for
+  sk="$WORK/select-checkout"; mkdir -p "$sk"
+  cp "$ROOT/system.sh" "$sk/"; cp -R "$ROOT/lib" "$sk/"
+  for s in reawaken.sh ascend.sh; do
+    printf '#!/usr/bin/env bash\necho "FAKE %s $*"\nexit 0\n' "$s" > "$sk/$s"; chmod +x "$sk/$s"
+  done
+  printf '%s\n' '*echo ok*|ok' '*system-facts*|agave_active=inactive\nfd_active=active\nfd_enabled=enabled\nfd_release=v26.1.0+concorde.1\nfd_config=yes\nfd_arb=yes' \
+    '*cat /home/sol/validator.sh*|#!/bin/bash\nexec agave-validator \\\\\\\\\n    --identity /home/sol/identity.json \\\\\\\\\n    --block-engine-url https://ny.mainnet.block-engine.jito.wtf \\\\\\\\\n    --expected-genesis-hash 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d \\\\\\\\\n    --ledger /mnt/ledger' > "$WORK/select-host.responses"
+  ssys() { ( cd "$sk" && STUB_RELEASES='v26.2.0+concorde.1|firedancer-linux-amd64' STUB_RESPONSES="$WORK/select-host.responses" \
+             python3 "$ROOT/test/pty-run.py" "$1" ./system.sh --host 1.2.3.4 --ssh-key "$WORK/key" ) | tr -d '\r'; }
+
+  out="$(ssys '\r')"
+  it "at a terminal system.sh offers the moves as a list, not a number to type"
+  assert_contains "$out" "up/down to move, Enter to choose, q to leave"
+  assert_not_contains "$out" "Choice [q]:"
+  it "Enter on the first line runs that move"
+  assert_contains "$out" "FAKE reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --fd-tag v26.2.0+concorde.1"
+  it "down and Enter runs the second"
+  assert_contains "$(ssys '\e[B\r')" "FAKE reawaken.sh rollback --host 1.2.3.4"
+  out="$(ssys '\e[B\e[B\r')"
+  it "the last line leaves the host as it is"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "FAKE"
+  out="$(ssys 'q')"
+  it "q leaves the host as it is"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "FAKE"
+fi
+
 if should_run "alias"; then
 group "SSH config aliases and why a connection failed"
   # shellcheck source=../lib/hexis.sh
@@ -3289,6 +3352,13 @@ STUB
   out=$(STUB_RESPONSES="$WORK/hl-ver.responses" system "${hl[@]}")
   it "system.sh shows the version the running validator reports"
   assert_contains "$out" "Runs:            Jito 4.4.1, sol.service active"
+  it "the report alone does not print the arise.sh command"
+  assert_not_contains "$out" "arise.sh"
+  it "nor the note about --tag"
+  assert_not_contains "$out" "Each one asks"
+  out=$(STUB_RESPONSES="$WORK/hl-ver.responses" system "${hl[@]}" --print)
+  it "--print adds the note about --tag"
+  assert_contains "$out" "add --tag <tag> to hold it to one"
   it "with nothing recorded, the arise.sh command still carries the vote account from validator.sh"
   assert_contains "$out" "--identity <staked_identity.json> --vote-account $HC_VOTE --network <net> --client <jito|agave>"
 
@@ -3299,13 +3369,13 @@ STUB
 
   for net in "mainnet|5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d" "testnet|4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"; do
     hl_host 'rpc=up\nbehind=0' '' | sed "s|    --rpc-port 8899|    --expected-genesis-hash ${net#*|} \\\\\\\\\\\\\\\\\\\\n    --rpc-port 8899|" > "$WORK/hl-net.responses"
-    out=$(STUB_RESPONSES="$WORK/hl-net.responses" system "${hl[@]}")
+    out=$(STUB_RESPONSES="$WORK/hl-net.responses" system "${hl[@]}" --print)
     it "the arise.sh command names ${net%%|*} when validator.sh has its genesis hash"
     assert_contains "$out" "--vote-account $HC_VOTE --network ${net%%|*} --client <jito|agave>"
   done
 
   hl_host 'rpc=up\nbehind=0' '' | sed "s|    --vote-account $HC_VOTE |    --vote-account /home/sol/vote.json |" > "$WORK/hl-novote.responses"
-  out=$(STUB_RESPONSES="$WORK/hl-novote.responses" system "${hl[@]}")
+  out=$(STUB_RESPONSES="$WORK/hl-novote.responses" system "${hl[@]}" --print)
   it "a vote account that could not be read stays a placeholder"
   assert_contains "$out" "--vote-account <pubkey> --network <net>"
   # Colour: for a terminal only, and never a change to what is said
@@ -3414,7 +3484,7 @@ group "recorded arise.sh flags"
     printf '%s\n' '*head -n 100 /home/sol/.arise-flags*|# recorded 2026-11-28 14:03 CST\n--vote-account VoTe111\n--network mainnet\n--client jito\n--client-version v4.4.1-jito\n--commission-bps 500\n--swap-size $(reboot)'
   } > "$WORK/flags-host.responses"
   fl_host > "$WORK/flags-none.responses"
-  out=$(STUB_RESPONSES="$WORK/flags-host.responses" system --host 1.2.3.4 --ssh-key "$WORK/key")
+  out=$(STUB_RESPONSES="$WORK/flags-host.responses" system --host 1.2.3.4 --ssh-key "$WORK/key" --print)
   it "system.sh prints the arise.sh command with the recorded flags"
   assert_contains "$out" "--identity <staked_identity.json> --vote-account VoTe111 --network mainnet --client jito --client-version v4.4.1-jito --commission-bps 500 --restart"
   it "system.sh says when they were recorded"
@@ -3422,7 +3492,7 @@ group "recorded arise.sh flags"
   it "system.sh leaves a tampered line out of the command"
   assert_not_contains "$out" "reboot"
 
-  out=$(STUB_RESPONSES="$WORK/flags-none.responses" system --host 1.2.3.4 --ssh-key "$WORK/key")
+  out=$(STUB_RESPONSES="$WORK/flags-none.responses" system --host 1.2.3.4 --ssh-key "$WORK/key" --print)
   it "system.sh keeps the placeholders for a host with nothing recorded"
   assert_contains "$out" "--vote-account <pubkey> --network <net>"
   it "and says that the next arise.sh run records them"

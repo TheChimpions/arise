@@ -42,6 +42,63 @@ log_info() {
 }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
+# ui_can_select — true when a list can be drawn and moved through: a real
+# terminal on both ends. A pipe, or the stand-in terminal the tests use, gets a
+# typed answer instead.
+ui_can_select() { [[ -t 0 && -t 1 && "${TERM:-dumb}" != "dumb" ]]; }
+
+# ui_select <title> <option>... — a list to move through with the arrow keys.
+# Sets UI_CHOICE to the index of the option chosen with Enter, counted from 0,
+# or to -1 when it was left with q or Esc. Also taken: j and k, and a digit to
+# jump to that line. Each option is one line, cut to the width of the terminal
+# so that redrawing the list in place stays in step with what is on screen.
+ui_select() {
+  local title="$1"; shift
+  local n=$# cur=0 key rest i line cols width
+  UI_CHOICE=-1
+  cols=$(tput cols 2>/dev/null || echo 80)
+  [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+  width=$((cols - 6)); (( width < 20 )) && width=20
+  printf '  %b%s%b\n' "$BOLD" "$title" "$NC"
+  printf '  %b%s%b\n' "$DIM" "up/down to move, Enter to choose, q to leave" "$NC"
+  # The cursor is hidden while the list is up, and put back however it ends
+  printf '\033[?25l'
+  trap 'printf "\033[?25h\n"; exit 130' INT
+  while :; do
+    i=0
+    for line in "$@"; do
+      line="${line:0:$width}"
+      if (( i == cur )); then
+        printf '\033[2K  %b> %s%b\n' "${GREEN}${BOLD}" "$line" "$NC"
+      else
+        printf '\033[2K    %s\n' "$line"
+      fi
+      i=$((i + 1))
+    done
+    IFS= read -rsn1 key || key="q"
+    case "$key" in
+      $'\033')
+        # An arrow key is Esc and two more characters; Esc alone is leaving
+        rest=""
+        IFS= read -rsn2 -t 1 rest || true
+        case "$rest" in
+          '[A'|'OA') cur=$(( (cur + n - 1) % n )) ;;
+          '[B'|'OB') cur=$(( (cur + 1) % n )) ;;
+          '')        break ;;
+        esac ;;
+      k) cur=$(( (cur + n - 1) % n )) ;;
+      j) cur=$(( (cur + 1) % n )) ;;
+      '') UI_CHOICE=$cur; break ;;
+      q|Q) break ;;
+      [1-9]) (( key <= n )) && cur=$((key - 1)) ;;
+    esac
+    printf '\033[%dA' "$n"
+  done
+  printf '\033[?25h'
+  trap - INT
+  return 0
+}
+
 # need_arg "$@" — in a flag loop: the flag at $1 takes a value, and there is one.
 # Without it a flag given last dies on "$2: unbound variable" under set -u.
 need_arg() { [[ $# -ge 2 ]] || { log_error "$1 requires a value"; usage; }; }

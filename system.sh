@@ -686,8 +686,10 @@ print_report() {
 print_report | paint
 
 # The arise.sh command for what the goals above do not cover. It applies on
-# any cluster, so it is shown on a testnet host too.
+# any cluster, so it is shown on a testnet host too. It is detail, not a next
+# step, so it is shown only when the commands are asked for with --print.
 report_arise_hint() {
+  $PRINT_ONLY || return 0
   if [[ -n "$ARISE_RECORDED" ]]; then
     echo "  Jito <-> Agave, leaving Hexis, or a new Jito/Agave version — arise.sh, with the"
     echo "  flags of its last run here${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})} and --client / --client-version changed:"
@@ -699,6 +701,10 @@ report_arise_hint() {
     echo "    ${ARISE_HINT}"
     echo "  (arise.sh records them on the host from its next run on, and they are then shown here.)"
   fi
+  if [[ "$STATE" == "firedancer" ]]; then
+    echo "  Here that installs the client beside Firedancer; 'agave' above then switches to it."
+  fi
+  echo ""
   return 0
 }
 
@@ -707,7 +713,6 @@ if [[ -z "$GOAL" ]] && $NOT_MAINNET; then
   { echo "  From here:       nothing — ${NOTE}"
     echo ""
     report_arise_hint
-    echo ""
   } | paint
   exit 0
 fi
@@ -746,16 +751,12 @@ print_moves() {
   [[ -z "$CMD" && "$NOTE" == already* ]] && echo "    upgrade     nothing to do: ${NOTE}"
   [[ -z "$CMD" && "$STATE" == "firedancer" ]] && $FD_IS_VANILLA && echo "    upgrade     ${VANILLA_UPGRADE_HINT}"
   echo ""
-  if [[ ${#MENU[@]} -gt 0 ]]; then
+  if [[ ${#MENU[@]} -gt 0 ]] && $PRINT_ONLY; then
     echo "  Each one asks before it stops or starts a validator, and uses the newest release"
     echo "  at the time it is run: add --tag <tag> to hold it to one."
     echo ""
   fi
   report_arise_hint
-  if [[ "$STATE" == "firedancer" ]]; then
-    echo "  Here that installs the client beside Firedancer; 'agave' above then switches to it."
-  fi
-  echo ""
   return 0
 }
 
@@ -770,21 +771,35 @@ if [[ -z "$GOAL" ]]; then
   if [[ ${#MENU[@]} -eq 0 ]] || $PRINT_ONLY || ! hexis_can_prompt; then
     exit 0
   fi
-  echo -e "  ${BOLD}What do you want to do?${NC}"
-  i=0
-  for g in "${MENU[@]}"; do
-    i=$((i + 1))
-    route "$g"; describe
-    printf '    %b%d)%b %-11s %s\n' "$BOLD" "$i" "$NC" "$g" "$DESC"
-  done
-  echo "    q) nothing — leave the host as it is"
-  IFS= read -rp "  Choice [q]: " choice || choice=""
-  echo ""
-  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#MENU[@]} )); then
-    GOAL="${MENU[$((choice - 1))]}"
+  if ui_can_select; then
+    # A list to move through; the last line is leaving the host alone
+    OPTIONS=()
+    for g in "${MENU[@]}"; do
+      route "$g"; describe
+      OPTIONS+=("$(printf '%-11s %s' "$g" "$DESC")")
+    done
+    OPTIONS+=("$(printf '%-11s %s' "nothing" "Leave the host as it is")")
+    ui_select "What do you want to do?" "${OPTIONS[@]}"
+    echo ""
+    if (( UI_CHOICE >= 0 && UI_CHOICE < ${#MENU[@]} )); then GOAL="${MENU[$UI_CHOICE]}"; fi
   else
-    # A goal typed by name is taken too
-    for g in "${MENU[@]}"; do [[ "$choice" == "$g" ]] && GOAL="$g"; done
+    # No terminal to draw on: the same choice, typed
+    echo -e "  ${BOLD}What do you want to do?${NC}"
+    i=0
+    for g in "${MENU[@]}"; do
+      i=$((i + 1))
+      route "$g"; describe
+      printf '    %b%d)%b %-11s %s\n' "$BOLD" "$i" "$NC" "$g" "$DESC"
+    done
+    echo "    q) nothing — leave the host as it is"
+    IFS= read -rp "  Choice [q]: " choice || choice=""
+    echo ""
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#MENU[@]} )); then
+      GOAL="${MENU[$((choice - 1))]}"
+    else
+      # A goal typed by name is taken too
+      for g in "${MENU[@]}"; do [[ "$choice" == "$g" ]] && GOAL="$g"; done
+    fi
   fi
   if [[ -z "$GOAL" ]]; then
     log_info "Nothing was changed."

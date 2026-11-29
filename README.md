@@ -333,9 +333,10 @@ script that owns it:
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
 
-Without a goal the report itself changes nothing. At a terminal it ends by asking which of
-the moves you want, by number or name; `q` or Enter leaves the host as it is. Run from a
-script or a pipe, it asks nothing and only reports.
+Without a goal the report itself changes nothing. At a terminal it ends with a list of the
+moves: the arrow keys (or `j` / `k`) move through it, Enter takes the line you are on, and
+`q`, Esc or the last line leaves the host as it is. Run from a script or a pipe, it asks
+nothing and only reports.
 
 It then stays with you through the move:
 
@@ -348,8 +349,7 @@ It then stays with you through the move:
   pointed back at the report to see what state the host is in.
 - The scripts behind the goals still ask before they stop or start a validator.
 
-`--print` shows the `ascend.sh` or `reawaken.sh` command behind each move, and with a goal
-shows that command without running it.
+`--print` shows the `ascend.sh` or `reawaken.sh` command behind each move, the `--tag` note, and the `arise.sh` command for what the goals do not cover. With a goal it shows that goal's command without running it.
 
 **Colour.** At a terminal the report is coloured: green for what is well, yellow for what
 wants a look (a pending reboot, a disk over 80%, a host check that found something), red
@@ -403,9 +403,9 @@ command it prints or runs carries `--admin-user <name>`. An `--admin-user` you p
 used as given.
 
 **The flags the host was set up with.** `arise.sh` ends each run by writing its flags to
-`/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back, so the `arise.sh`
+`/home/sol/.arise-flags` (mode 600), and `system.sh --print` reads them back, so the `arise.sh`
 command it prints for a client or version change is the real one instead of one with
-placeholders. Never written: the Hexis credentials, `--metrics-config`, paths to files on
+placeholders. The report without `--print` leaves that command out. Never written: the Hexis credentials, `--metrics-config`, paths to files on
 your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`,
 `--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to
 one run (`--restart`, `--dry-run`, `--confirm-format`, the restart window). Add those back
@@ -463,7 +463,7 @@ back to `cutover`, which then only does those steps.
 
 `arise.sh` describes what a host should be, so changing client is the same command
 with a different `--client`. Run it with the flags the host was set up with, the new
-client, and `--restart`. `./system.sh --host <ip> --ssh-key <key>` prints that command
+client, and `--restart`. `./system.sh --host <ip> --ssh-key <key> --print` prints that command
 with the flags recorded on the host:
 
 ```bash
@@ -580,6 +580,7 @@ Solo Leveling; a new script gets a name whose meaning matches what it does.
 ./test/run.sh patcher      # only cases matching a name
 ```
 
+The select list is driven on a pseudo-terminal by `test/pty-run.py`, which needs `python3`.
 `ssh`, `scp` and `gh` are stubbed (`test/stubs/`) and host responses come from glob→output
 fixtures (`test/fixtures/`), so the suite runs offline and touches no server. It covers the
 `validator.sh` rewriter (including the shapes it must refuse rather than mangle), config
