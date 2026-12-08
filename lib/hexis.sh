@@ -15,14 +15,197 @@
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+# Colour goes to a terminal and nowhere else: a pipe, a file or a CI log gets
+# plain text. NO_COLOR (https://no-color.org) turns it off at a terminal, and
+# FORCE_COLOR=1 turns it on without one, for 'less -R' and the like.
+UI_COLOR=false
+if [[ -z "${NO_COLOR:-}" ]] && { [[ "${FORCE_COLOR:-}" == "1" ]] || [[ -t 1 && "${TERM:-dumb}" != "dumb" ]]; }; then
+  UI_COLOR=true
+fi
+if $UI_COLOR; then
+  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
+  BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+else
+  RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; DIM=''; NC=''
+fi
 
-log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
+# A "Step N: ..." line is a heading in a long run: in colour it stands apart,
+# so the place a run has reached can be found by eye. Without colour it is an
+# ordinary [INFO] line, as it always was.
+log_info() {
+  if $UI_COLOR && [[ "${1:-}" == "Step "* ]]; then
+    echo ""
+    echo -e "${BOLD}${CYAN}▸ $*${NC}"
+  else
+    echo -e "${GREEN}[INFO]${NC}  $*"
+  fi
+}
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
+# ui_can_select — true when a list can be drawn and moved through: a real
+# terminal on both ends. A pipe, or the stand-in terminal the tests use, gets a
+# typed answer instead.
+ui_can_select() { [[ -t 0 && -t 1 && "${TERM:-dumb}" != "dumb" ]]; }
+
+# ui_select <title> <option>... — a list to move through with the arrow keys.
+# Sets UI_CHOICE to the index of the option chosen with Enter, counted from 0,
+# or to -1 when it was left with q or Esc. Also taken: j and k, and a digit to
+# jump to that line. Each option is one line, cut to the width of the terminal
+# so that redrawing the list in place stays in step with what is on screen.
+ui_select() {
+  local title="$1"; shift
+  local n=$# cur=0 key rest i line cols width
+  UI_CHOICE=-1
+  cols=$(tput cols 2>/dev/null || echo 80)
+  [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+  width=$((cols - 6)); (( width < 20 )) && width=20
+  printf '  %b%s%b\n' "$BOLD" "$title" "$NC"
+  printf '  %b%s%b\n' "$DIM" "up/down to move, Enter to choose, q to leave" "$NC"
+  # The cursor is hidden while the list is up, and put back however it ends
+  printf '\033[?25l'
+  trap 'printf "\033[?25h\n"; exit 130' INT
+  while :; do
+    i=0
+    for line in "$@"; do
+      line="${line:0:$width}"
+      if (( i == cur )); then
+        printf '\033[2K  %b> %s%b\n' "${GREEN}${BOLD}" "$line" "$NC"
+      else
+        printf '\033[2K    %s\n' "$line"
+      fi
+      i=$((i + 1))
+    done
+    IFS= read -rsn1 key || key="q"
+    case "$key" in
+      $'\033')
+        # An arrow key is Esc and two more characters; Esc alone is leaving
+        rest=""
+        IFS= read -rsn2 -t 1 rest || true
+        case "$rest" in
+          '[A'|'OA') cur=$(( (cur + n - 1) % n )) ;;
+          '[B'|'OB') cur=$(( (cur + 1) % n )) ;;
+          '')        break ;;
+        esac ;;
+      k) cur=$(( (cur + n - 1) % n )) ;;
+      j) cur=$(( (cur + 1) % n )) ;;
+      '') UI_CHOICE=$cur; break ;;
+      q|Q) break ;;
+      [1-9]) (( key <= n )) && cur=$((key - 1)) ;;
+    esac
+    printf '\033[%dA' "$n"
+  done
+  printf '\033[?25h'
+  trap - INT
+  return 0
+}
+
+# need_arg "$@" — in a flag loop: the flag at $1 takes a value, and there is one.
+# Without it a flag given last dies on "$2: unbound variable" under set -u.
+need_arg() { [[ $# -ge 2 ]] || { log_error "$1 requires a value"; usage; }; }
+
+# ---------------------------------------------------------------------------
+# The flags a host was set up with
+#
+# arise.sh describes what a host should be, so changing its client or version
+# means running it again with the flags it was given before. It writes them to
+# ARISE_FLAGS_NAME in the validator user's home at the end of a run, one
+# "--flag [value]" per line, and system.sh reads them back to print the command.
+#
+# Left out, always: credentials, paths to files on the operator's machine, how
+# the host is reached (system.sh is told that itself), and what only applied to
+# the one run. The validator user owns the file and can change it, so what is
+# read back is checked line by line and is only ever printed, never run.
+# ---------------------------------------------------------------------------
+ARISE_FLAGS_NAME=".arise-flags"
+RE_ARISE_FLAG='^--[a-z][a-z0-9-]*$'
+RE_ARISE_FLAG_VALUE='^[A-Za-z0-9._:/@=,+-]+$'
+ARISE_FLAGS_NOT_KEPT=" --host --ssh-key --host-key-fingerprint --root-user --admin-user --identity \
+--restart --dry-run --confirm-format --min-idle-time --max-delinquent-stake --github-ssh-key \
+--metrics-config --hexis-jup-key --hexis-metrics-config \
+--hexis-binary --hexis-setup-binary --hexis-config --hexis-signer --fd-binary --concorde-tables "
+
+# arise_flags_record <arise.sh arguments...> — the lines of the flags file for
+# those arguments. A flag given twice is kept once, with its last value, which
+# is how arise.sh reads it; so a value settled during the run (a version picked
+# from the list, a commission typed at the prompt) is recorded by appending it.
+arise_flags_record() {
+  local flag value has_value
+  printf '# recorded %s\n' "$(date '+%Y-%m-%d %H:%M %Z')"
+  printf '%s\n' "# The flags of the last arise.sh run on this host. Not kept: credentials, paths to" \
+                "# files on the machine it was run from, and what only applied to that run."
+  while [[ $# -gt 0 ]]; do
+    flag="$1"; shift
+    value=""; has_value=false
+    if [[ $# -gt 0 && "$1" != --* ]]; then value="$1"; has_value=true; shift; fi
+    case "$flag" in
+      --jito-version) flag="--client-version" ;;
+      --jito-repo)    flag="--client-repo" ;;
+      --build-jito)   flag="--build-client" ;;
+    esac
+    [[ "$flag" =~ $RE_ARISE_FLAG ]] || continue
+    [[ "$ARISE_FLAGS_NOT_KEPT" == *" $flag "* ]] && continue
+    if $has_value; then
+      [[ "$value" =~ $RE_ARISE_FLAG_VALUE ]] || continue
+      printf '%s %s\n' "$flag" "$value"
+    else
+      printf '%s\n' "$flag"
+    fi
+  done | awk '{ f = $1; if (!(f in last)) order[++n] = f; last[f] = $0 } END { for (i = 1; i <= n; i++) print last[order[i]] }'
+}
+
+# arise_flags_command <content of the flags file> — the flags on one line, for a
+# printed command. A line that is not a plain "--flag [value]", or that names a
+# flag which is never kept, is dropped.
+arise_flags_command() {
+  local line flag out=""
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    flag="${line%% *}"
+    [[ "$flag" =~ $RE_ARISE_FLAG ]] || continue
+    [[ "$ARISE_FLAGS_NOT_KEPT" == *" $flag "* ]] && continue
+    if [[ "$line" == *" "* ]]; then
+      [[ "${line#* }" =~ $RE_ARISE_FLAG_VALUE ]] || continue
+    fi
+    out+="${out:+ }${line}"
+  done <<<"$1"
+  printf '%s' "$out"
+}
+
+# arise_flags_for <recorded flags on one line> <client> [version] — the same
+# flags for a run that sets the host up as <client>: the client, its version and
+# everything that belongs to another client (Hexis, Firedancer) are left out,
+# and the new client is put at the end. A repo given for the old client goes
+# too, unless the client stays the same. Without a version none is named, and
+# arise.sh lists the recent ones to choose from.
+arise_flags_for() {
+  local client="$2" version="${3:-}" out="" tok same=false drop_value=false
+  local toks=()
+  read -r -a toks <<<"$1"
+  local i
+  for ((i = 0; i < ${#toks[@]}; i++)); do
+    [[ "${toks[$i]}" == "--client" && "${toks[$((i + 1))]:-}" == "$client" ]] && same=true
+  done
+  for tok in ${toks[@]+"${toks[@]}"}; do
+    if $drop_value; then
+      drop_value=false
+      [[ "$tok" != --* ]] && continue
+    fi
+    case "$tok" in
+      --client|--client-version|--fd-tag|--fd-asset|--hexis-*) drop_value=true; continue ;;
+      --client-repo) if ! $same; then drop_value=true; continue; fi ;;
+      --hexis|--fd-vanilla|--build-client) continue ;;
+    esac
+    out+="${out:+ }${tok}"
+  done
+  out+="${out:+ }--client ${client}"
+  [[ -n "$version" ]] && out+=" --client-version ${version}"
+  printf '%s' "$out"
+}
+
+# arise_flags_date <content of the flags file> — when it was written, or nothing
+arise_flags_date() {
+  sed -n 's/^# recorded \([0-9A-Za-z: +-]\{1,40\}\)$/\1/p' <<<"$1" | head -1
+}
 
 # ---------------------------------------------------------------------------
 # Hexis defaults
@@ -564,6 +747,7 @@ EOF
 
 # The Hexis builds, Agave and Firedancer alike, exist for mainnet only.
 MAINNET_GENESIS_HASH="5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+TESTNET_GENESIS_HASH="4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"
 
 # perch reads what Firedancer says about itself — voting, replay, turbine, tile
 # heartbeats, how full the accounts index is — from Firedancer's metrics port,

@@ -71,8 +71,29 @@ What is different from the Concorde, which the rest of this page describes:
   turn it off, as on the Concorde, so `cutover` treats both the same way.
 - **The release name** is the version the binary reports, or `build-<checksum>` when that
   is not a plain version. It is the directory under `/home/sol/firedancer/releases/`.
-- **`system.sh upgrade`** prints the command and runs nothing: there is no release for it
-  to fetch.
+- **`system.sh upgrade`** asks for the binary you built: there is no release for it to fetch.
+
+### Between the Concorde and vanilla Firedancer
+
+A host that runs one can be moved to the other with one restart, by `upgrade`:
+
+```bash
+# Concorde -> vanilla (or: ./system.sh vanilla --host <ip> ...)
+./reawaken.sh upgrade --host <ip> --ssh-key ~/.ssh/<key> --vanilla --fd-binary ./firedancer
+
+# vanilla -> Concorde (or: ./system.sh firedancer --host <ip> ...)
+./reawaken.sh upgrade --host <ip> --ssh-key ~/.ssh/<key> --fd-tag 'v26.10.8+concorde.4'
+```
+
+- **The binary and the config change together.** One Firedancer's config does not start the other's binary. The new config is shown as a diff; if you decline it, the binary is put back as well and nothing has changed.
+- **To vanilla:** the firewall rules that let Hexis reach Control and metrics are removed, metrics move to `127.0.0.1`, and perch is pointed there. The Control rules are left when the Agave client behind Firedancer is the Hexis one, which uses the same port. The arb signer stays at `/home/sol/firedancer/arb-signer.json`, unused. Tell Hexis the host no longer runs the arb.
+- **To the Concorde:** mainnet only. The arb signer is the one left on the host, the Hexis Agave client's, or the one you pass (`--hexis-signer`, `--generate-signer`). The Hexis firewall rules are added again. With a Hexis binary given as a file instead of a tag, add `--concorde`: without it a vanilla host treats `--fd-binary` as a vanilla upgrade.
+- **`upgrade --previous` does not undo this.** It swaps the binary only. The way back is the same move in the other direction.
+- **The restart window** is the upgrade one: 20 minutes with no leader slot, and the snapshot is fetched first.
+
+Behind a plain Agave `validator.sh`, which names no Block Engine, `stage` and `upgrade` on a host that already has a Firedancer config carry over what that config says: its Block Engine and commission, or none.
+
+Neither direction has been run on a real host yet. Use `--dry-run` first and read the plan and the config it prints.
 
 The config written is the same one the Concorde gets, minus its arb tables. It was checked
 key by key against the project's `v26.11.1`, and `stage` checks it with the binary's own
@@ -182,11 +203,22 @@ Things that change on Firedancer:
   a current one on disk first, while the validator still runs:
   - `cutover` links Agave's newest full snapshot and incremental into Firedancer's
     snapshot directory.
-  - `cutover` and `upgrade` fetch the current full snapshot from an HTTP mirror
-    (`--snapshot-mirror`, default `https://snapshots.avorio.network/mainnet-beta`), when
-    it is newer than what is on disk. The mirror is a third party: its file is taken
+  - `cutover` and `upgrade` fetch the current full snapshot from an HTTP mirror, when
+    it is newer than what is on disk. `--snapshot-mirror` takes one or several,
+    separated by commas; the default is our own, `https://snapshots.chimpions.art/mainnet`
+    ([chimp-snap](https://github.com/TheChimpions/chimp-snap)), then
+    `https://snapshots.avorio.network/mainnet-beta`. Each is asked what it serves, and the
+    newest snapshot is fetched from the first mirror that can deliver it, so one that is
+    down or a snapshot behind does not stand in the way. A mirror's file is taken
     only when a validator on the snapshot allow list serves a full snapshot with the
-    same slot and hash. That check is on the name, not the bytes.
+    same slot and hash. The downloaded file is then checked against the SHA-256 the
+    mirror publishes in `latest.json`, when it publishes one (ours does): a file that
+    does not match is discarded. That catches a damaged download; the trust still
+    comes from the allow list, since the checksum is the mirror's own. When this does not
+    leave a current snapshot on disk (the mirrors are down, no trusted validator serves
+    their file, the download did not finish or did not match its checksum), they say why and ask again before anything
+    is stopped, because the restart then takes about an hour instead of minutes. `--yes`
+    goes on without asking.
   - **Every start of `firedancer.service` does the same**, as a pre-start step
     (`/usr/local/sbin/firedancer-snapshot-prefetch`, root's file). That is what covers a
     crash, a reboot, or a restart nobody planned: without it such a start is the hour's
