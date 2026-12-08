@@ -499,10 +499,13 @@ fd_prefetch_snapshot() {
     return 0
   fi
   log_info "Pre-downloading the full snapshot from ${MIRROR_TEXT} — the validator keeps running"
-  # Shown as it comes (the download reports its progress) and kept, to read the result from
-  local out
+  # Shown as it comes (the download reports its progress) and kept, to read the
+  # result from. Each line is written to this script's own output through a
+  # copy of its descriptor. "tee /dev/fd/3" would open that output a second
+  # time, and on Linux, when it is a file, that truncates what is already in it.
+  local out line
   exec 3>&1
-  out=$(root_script <<SCRIPT | tee /dev/fd/3 || true
+  out=$(root_script <<SCRIPT | while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line" >&3; printf '%s\n' "$line"; done || true
 $(fd_render_snapshot_prefetch "$mirror" "$snaps" "$user" "$FD_CONFIG" "$log" "${1:-}" "$(fd_vsh_flag "$VSH" "--rpc-port")")
 SCRIPT
   )
