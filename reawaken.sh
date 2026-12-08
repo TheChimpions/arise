@@ -546,7 +546,7 @@ mem_check() {
 # ---------------------------------------------------------------------------
 log_info "Mode: ${MODE}  Host: ${SOL_HOST}  Firedancer dir: ${FD_DIR}"
 
-if ! probe "echo ok" | grep -q ok; then
+if [[ "$(probe "echo ok")" != *ok* ]]; then
   log_error "Cannot SSH to ${SOL_HOST}"
   log_ssh_failure log_error "$SOL_HOST"
   exit 1

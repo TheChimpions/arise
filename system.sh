@@ -187,7 +187,7 @@ STATE=""
 SOURCE=""
 HEXIS_DIR=""
 VSH=""
-if ! probe "echo ok" | grep -q ok; then
+if [[ "$(probe "echo ok")" != *ok* ]]; then
   STATE="unreachable"
 else
   VSH=$(probe "cat ${VALIDATOR_SH}")
