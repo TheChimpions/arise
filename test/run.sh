@@ -2450,11 +2450,14 @@ group "reawaken.sh"
   CC_LIVE='agave_active=inactive\nagave_enabled=disabled\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.10.8+concorde.4\nfd_config=yes\nfd_arb=yes\nfd_signer=yes'
   OS_LIVE='agave_active=inactive\nagave_enabled=disabled\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.11.0\nfd_config=yes\nfd_arb=no'
   # sw_host <file> <facts> <validator.sh lines> — a host the move can really be run on
+  # fd_host writes a file of its own, which is then read in. Handing it
+  # /dev/stdout would open the response file a second time, and on Linux that
+  # truncates the lines already written to it.
   sw_host() {
     { printf '%s\n' '*firedancer.incoming version*|v26.11.1 (0123abc)'
       printf '%s\n' '*firedancer mem*|  Total Memory Locked      189 GiB + 644 MiB\n  Required Gigantic Pages  183'
       printf '%s\n' '*diff -u*|-[arb]'
-      fd_host /dev/stdout "$2" "$3"; } > "$1"
+      fd_host "$1.host" "$2" "$3"; cat "$1.host"; } > "$1"
   }
   sw_host "$WORK/sw-cc.responses" "$CC_LIVE" "${KV}${JITO}"
   sw_host "$WORK/sw-cc-hexis.responses" "$CC_LIVE" "${KV}${JITO}${HEXIS}"
@@ -2557,7 +2560,7 @@ group "reawaken.sh"
 
   # A plain Agave validator.sh names no Block Engine: an upgrade keeps what the config has
   { printf '%s\n' '*cat /home/sol/firedancer/config.toml*|name = "fd1"\nuser = "sol"\n[tiles.bundle]\n    enabled = true\n    url = "https://ams.mainnet.block-engine.jito.wtf"\n    commission_bps = 700\n[paths]\n    base = "/mnt/ledger/firedancer"'
-    fd_host /dev/stdout "$OS_LIVE" "$KV"; } > "$WORK/sw-be.responses"
+    fd_host "$WORK/sw-be.host" "$OS_LIVE" "$KV"; cat "$WORK/sw-be.host"; } > "$WORK/sw-be.responses"
   out="$(STUB_RESPONSES=$WORK/sw-be.responses reawaken "${sw[@]}" --fd-binary "$WORK/binary" --dry-run)"
   it "an upgrade behind a plain Agave validator.sh carries the Block Engine over from the config on the host"
   assert_contains "$out" "Block Engine: carried over from /home/sol/firedancer/config.toml"
