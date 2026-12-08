@@ -77,7 +77,8 @@ back from Firedancer to the client it ran before, is one step.
 Jito and plain Agave are built on the host by arise.sh, which rewrites validator.sh
 from its flags. It is run from here with the flags it recorded on the host on its
 last run, and asks for your staked identity file. On a host where it has recorded
-nothing yet, the command is printed for you to complete and run yourself.
+nothing, the flags are read back from validator.sh, and it is run only at a
+terminal, after you have seen the command.
 
 Options:
   --host-key-fingerprint <fp>
@@ -529,8 +530,10 @@ fi
 # ---------------------------------------------------------------------------
 # Sets CMD (empty when there is nothing to run), NOTE (why, or what follows),
 # NEED (what the command still needs from you: fd-binary, identity, signer,
-# block-engine) and ARISE_BLOCKED (the move is arise.sh's and cannot be run
-# from here yet).
+# block-engine), THEN (a second command that completes the move),
+# ARISE_GUESSED (the arise.sh flags were read back from validator.sh, not
+# recorded by arise.sh) and ARISE_BLOCKED (the move is arise.sh's and its
+# flags could not be worked out).
 ALL_GOALS="upgrade hexis firedancer vanilla jito agave"
 pass_has() { local a; for a in ${PASS[@]+"${PASS[@]}"}; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
 client_label() {
@@ -545,17 +548,60 @@ client_label() {
 # on the host and rewrites validator.sh from its flags. Run from here only with
 # the flags it recorded on the host; guessed ones would set the host up anew.
 arise_route() {
+  local from_host
   if [[ "$SOL_USER" != "sol" ]]; then
     NOTE="arise.sh does this, and it only knows the validator user 'sol'"
-  elif [[ -z "$ARISE_RECORDED" ]]; then
-    ARISE_BLOCKED=true
-    ARISE_CLIENT="$1"
-    NOTE="arise.sh does this, and it has recorded no flags on this host yet"
-  else
+  elif [[ -n "$ARISE_RECORDED" ]]; then
     CMD="./arise.sh ${ARISE_HOST_ARGS} $(arise_flags_for "$ARISE_RECORDED" "$1" "$TAG") --restart"
     NEED="identity"
     NOTE="with the flags arise.sh recorded on this host${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})}. Credentials and files on your machine are not among them: add any you used after '--'"
+  elif from_host=$(arise_flags_from_host); then
+    # Nothing recorded: the settings are read back from validator.sh. That is
+    # a reconstruction, so it is only ever run with the operator looking at it.
+    CMD="./arise.sh ${ARISE_HOST_ARGS} $(arise_flags_for "$from_host" "$1" "$TAG") --restart"
+    NEED="identity"
+    ARISE_GUESSED=true
+    NOTE="arise.sh has recorded no flags on this host, so these were worked out from validator.sh there. Check them before you run it"
+  else
+    ARISE_BLOCKED=true
+    ARISE_CLIENT="$1"
+    NOTE="arise.sh does this, and it has recorded no flags on this host yet"
   fi
+}
+
+# arise_flags_from_host — the arise.sh flags that would write the validator.sh
+# this host has: for a host where arise.sh has recorded none. Fails when the
+# vote account or the cluster could not be read, or the ledger is somewhere
+# arise.sh would not put it — it would then write a validator.sh for another
+# ledger. Disks and perch are left as they are.
+arise_flags_from_host() {
+  local out v cores poh iface
+  [[ -n "$VOTE_PUBKEY" && -n "$HOST_NETWORK" ]] || return 1
+  case "$LEDGER_PATH" in
+    /mnt/ledger|"/home/${SOL_USER}/ledger") ;;
+    *) return 1 ;;
+  esac
+  out="--vote-account ${VOTE_PUBKEY} --network ${HOST_NETWORK}"
+  v=$(fd_vsh_flag "$VSH" "--commission-bps")
+  [[ "$v" =~ ^[0-9]{1,5}$ ]] && out+=" --commission-bps ${v}"
+  # XDP, under the flag names Agave has used for it
+  cores=$(fd_vsh_flag "$VSH" "--xdp-cpu-cores");       [[ -n "$cores" ]] || cores=$(fd_vsh_flag "$VSH" "--experimental-retransmit-xdp-cpu-cores")
+  poh=$(fd_vsh_flag "$VSH" "--poh-pinned-cpu-core");   [[ -n "$poh" ]]   || poh=$(fd_vsh_flag "$VSH" "--experimental-poh-pinned-cpu-core")
+  iface=$(fd_vsh_flag "$VSH" "--xdp-interface");       [[ -n "$iface" ]] || iface=$(fd_vsh_flag "$VSH" "--experimental-retransmit-xdp-interface")
+  if [[ "$cores" =~ ^[0-9][0-9,-]*$ ]]; then
+    out+=" --xdp-cpu-cores ${cores}"
+    [[ "$poh" =~ ^[0-9]{1,4}$ ]] && out+=" --poh-pinned-core ${poh}"
+    [[ "$iface" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && out+=" --xdp-interface ${iface}"
+    if fd_vsh_has "$VSH" "--xdp-zero-copy" || fd_vsh_has "$VSH" "--experimental-retransmit-xdp-zero-copy"; then out+=" --xdp-zero-copy on"
+    else out+=" --xdp-zero-copy off"; fi
+  else
+    out+=" --no-xdp"
+  fi
+  # The cluster metrics endpoint validator.sh exports, when it is a plain value
+  v=$(sed -n 's/^[[:space:]]*export[[:space:]]\{1,\}SOLANA_METRICS_CONFIG="\(.*\)"[[:space:]]*$/\1/p' <<<"$VSH" | head -1)
+  [[ "$v" =~ $RE_ARISE_FLAG_VALUE ]] && out+=" --metrics-config ${v}"
+  out+=" --no-auto-disks --no-perch"
+  printf '%s' "$out"
 }
 
 # The arise.sh command for a host with nothing recorded: what could be read
@@ -566,7 +612,7 @@ arise_blocked_cmd() {
 }
 
 route() {
-  CMD=""; NOTE=""; NEED=""; ARISE_BLOCKED=false; ARISE_CLIENT=""
+  CMD=""; NOTE=""; NEED=""; THEN=""; ARISE_BLOCKED=false; ARISE_CLIENT=""; ARISE_GUESSED=false
   ROUTED="$1"
   local fd_staged="" unfinished=false want other
   if $NOT_MAINNET && [[ "$1" == "hexis" || "$1" == "firedancer" ]]; then
@@ -607,7 +653,15 @@ route() {
         hexis) NOTE="already runs the Hexis Agave client (goal: upgrade)" ;;
         firedancer)
           if [[ "$SOURCE" == "hexis" ]]; then CMD="./reawaken.sh rollback ${HOST_ARGS}"
-          else NOTE="runs Firedancer with ${SOURCE_LABEL} behind it: go back to that first (goal: ${SOURCE}), then 'hexis'"; fi ;;
+          elif [[ -z "$NEW_AGAVE" ]]; then NOTE="could not read the release list — pass --tag"
+          else
+            # The Hexis Agave client is installed behind Firedancer, which
+            # keeps running; going back then starts it instead of ${SOURCE_LABEL}.
+            # One stop of the validator, not two.
+            CMD="./ascend.sh migrate ${HOST_ARGS} --hexis-tag '${NEW_AGAVE}'"
+            THEN="./reawaken.sh rollback ${HOST_ARGS}"
+            NOTE="pass the Hexis signer after '--': -- --hexis-signer <signing_key.json>"
+          fi ;;
         *)
           if [[ -z "$NEW_AGAVE" ]]; then NOTE="could not read the release list — pass --tag"
           else CMD="./ascend.sh migrate ${HOST_ARGS} --hexis-tag '${NEW_AGAVE}' --restart"; NOTE="pass the Hexis signer after '--': -- --hexis-signer <signing_key.json>"; fi ;;
@@ -781,7 +835,9 @@ describe() {
   DESC=""
   case "$CMD" in
     *"ascend.sh upgrade"*)    DESC="Upgrade the Hexis Agave client, $(fact agave_release) -> ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
-    *"ascend.sh migrate"*)    DESC="Move from ${SOURCE_LABEL} onto the Hexis Agave client ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
+    *"ascend.sh migrate"*)
+      if [[ -n "$THEN" ]]; then DESC="Move from Firedancer to the Hexis Agave client ${NEW_AGAVE}: installs it behind Firedancer, then stops Firedancer and starts it"
+      else DESC="Move from ${SOURCE_LABEL} onto the Hexis Agave client ${NEW_AGAVE}. Restarts the validator at a safe window"; fi ;;
     *"reawaken.sh stage"*)
       if [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 1 of 2: put your build on the host. Nothing is stopped or started"
       else DESC="Move to Firedancer, step 1 of 2: put ${NEW_FD} on the host. Nothing is stopped or started"; fi ;;
@@ -825,6 +881,7 @@ print_moves() {
     printf '    %-11s %s\n' "$g" "$DESC"
     printf '    %-11s   %s %s %s\n' "" "$0" "$g" "$SYSTEM_ARGS"
     $PRINT_ONLY && printf '    %-11s   runs: %s\n' "" "$(show_cmd)"
+    [[ -n "$THEN" ]] && $PRINT_ONLY && printf '    %-11s   then: %s\n' "" "$THEN"
     [[ -n "$NOTE" ]] && $PRINT_ONLY && printf '    %-11s   (%s)\n' "" "$NOTE"
   done
   route upgrade
@@ -834,13 +891,13 @@ print_moves() {
     # be completed with the flags the host was set up with
     for g in $blocked; do
       route "$g"
-      printf '    %-11s %s\n' "$g" "by arise.sh, which has recorded no flags on this host yet. Complete this and run it yourself:"
+      printf '    %-11s %s\n' "$g" "by arise.sh, whose flags for this host could not be worked out. Complete this and run it yourself:"
       printf '    %-11s   %s\n' "" "$(arise_blocked_cmd "$ARISE_CLIENT")"
     done
     echo "    (arise.sh rewrites validator.sh from its flags, so give it the ones this host was set up with."
     echo "     It records them on the host from that run on, and these moves are then run from here.)"
   elif [[ -n "$blocked" ]]; then
-    echo "    ${blocked// /, }: through arise.sh, which has recorded no flags on this host yet (--print shows the command)"
+    echo "    ${blocked// /, }: through arise.sh, whose flags for this host could not be worked out (--print shows the command)"
   fi
   if $NOT_MAINNET; then
     route firedancer
@@ -909,8 +966,8 @@ if [[ -z "$CMD" ]]; then
     exit 0
   fi
   if $ARISE_BLOCKED; then
-    log_warn "'${GOAL}' is arise.sh's to do, and it has recorded no flags on ${SOL_HOST} yet, so it is not run from here:"
-    log_warn "it rewrites validator.sh from its flags, and guessed ones would set the host up differently."
+    log_warn "'${GOAL}' is arise.sh's to do. It has recorded no flags on ${SOL_HOST}, and they could not be worked out from"
+    log_warn "validator.sh there (the vote account, the cluster, or a ledger where arise.sh would put it), so it is not run from here."
     log_warn "Run it yourself, with the flags the host was set up with. What could be read from the host is filled in:"
     echo ""
     echo "  $(arise_blocked_cmd "$ARISE_CLIENT")"
@@ -1012,15 +1069,33 @@ describe
 if $PRINT_ONLY; then
   [[ -n "$NOTE" ]] && log_info "$NOTE"
   log_info "Would run: ${SHOWN}"
+  [[ -n "$THEN" ]] && log_info "     then: ${THEN}"
   exit 0
 fi
 
 if [[ "$CMD" == *"arise.sh"* ]]; then
   # arise.sh does not ask before it restarts an Agave-family validator, so it
   # is asked here, with the command in front of the operator.
-  log_warn "arise.sh sets ${SOL_HOST} up again from the flags it recorded there${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})}: it rewrites"
-  log_warn "validator.sh, and restarts the validator when a window with no leader slot comes."
-  log_warn "Not recorded, so add after '--' any you used: credentials, --metrics-config, files on this machine."
+  if $ARISE_GUESSED; then
+    log_warn "arise.sh has recorded no flags on ${SOL_HOST}, so the ones below were worked out from validator.sh there:"
+    log_warn "vote account, cluster, commission, XDP and metrics. --no-auto-disks and --no-perch leave the disks and perch alone."
+    log_warn "arise.sh sets up a host, not only its client. It rewrites validator.sh from these flags, so anything edited"
+    log_warn "there by hand is lost, and it applies its own users, SSH hardening and firewall rules: on a host it did not"
+    log_warn "set up, that can change more than the client. To see what it would run first, add:  -- --dry-run"
+    if ! hexis_can_prompt; then
+      echo "  ${CMD}"
+      log_error "Flags that were worked out are only run with you there to check them: run this at a terminal, or run the command yourself."
+      exit 1
+    fi
+  else
+    log_warn "arise.sh sets ${SOL_HOST} up again from the flags it recorded there${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})}: it rewrites"
+    log_warn "validator.sh, and not recorded, so to be added after '--' if you used them, are credentials, --metrics-config and files on this machine."
+  fi
+  if [[ "$STATE" == "firedancer" ]]; then
+    log_warn "Firedancer keeps running while the client is installed; reawaken.sh then asks before it stops it."
+  else
+    log_warn "It restarts the validator when a window with no leader slot comes, without asking again."
+  fi
   echo "  ${CMD}"
   if hexis_can_prompt; then
     IFS= read -rp "  Run it? [y/N]: " answer || answer=""
@@ -1029,6 +1104,17 @@ if [[ "$CMD" == *"arise.sh"* ]]; then
       log_info "Nothing was changed."
       exit 0
     fi
+  fi
+fi
+
+if [[ "$CMD" == *"arise.sh"* ]] && ! pass_has --dry-run; then
+  # arise.sh keeps no copy of the validator.sh it replaces
+  VSH_COPY="${VALIDATOR_SH}.before-arise.$(date +%Y%m%d%H%M%S)"
+  if [[ "$(probe "cp -p ${VALIDATOR_SH} ${VSH_COPY} && echo copied")" == "copied" ]]; then
+    log_info "The validator.sh there now is kept as ${VSH_COPY}"
+  else
+    log_error "Could not keep a copy of ${VALIDATOR_SH} on ${SOL_HOST} — not running arise.sh without one."
+    exit 1
   fi
 fi
 
@@ -1072,6 +1158,22 @@ if $STAGED_NOW && ! pass_has --dry-run; then
   fi
   log_info "When you are ready:  $0 ${GOAL} ${SYSTEM_ARGS}"
   exit 0
+fi
+
+if [[ -n "$THEN" ]]; then
+  # The second half of a move that takes two scripts. The script asks before
+  # it stops anything; a dry run of the first half is one of the second too.
+  pass_has --dry-run && THEN+=" --dry-run"
+  log_info "Next: ${THEN}"
+  echo ""
+  rc=0
+  eval "${THEN}" || rc=$?
+  echo ""
+  if [[ $rc -ne 0 ]]; then
+    log_error "'${GOAL}' is half done (exit ${rc}): the first step worked, this one did not finish."
+    log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+    exit "$rc"
+  fi
 fi
 
 log_info "Done. See how the host is doing:  $0 ${SYSTEM_ARGS}"

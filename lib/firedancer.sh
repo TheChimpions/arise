@@ -52,10 +52,12 @@ FD_SNAPSHOTS_MODE="0700"
 
 FD_LOGROTATE_FILE="/etc/logrotate.d/firedancer"
 
-# HTTP mirror the full snapshot is pre-downloaded from before a restart, and how
-# many byte ranges it is fetched in at once. <mirror>/snapshot.tar.bz2 has to
-# redirect to the real file name, the way an Agave RPC port does.
-FD_SNAPSHOT_MIRROR="https://snapshots.avorio.network/mainnet-beta"
+# HTTP mirrors the full snapshot is pre-downloaded from before a restart, tried
+# in this order when they serve the same snapshot, and how many byte ranges it
+# is fetched in at once. <mirror>/snapshot.tar.bz2 has to redirect to the real
+# file name, the way an Agave RPC port does. The first is our own
+# (TheChimpions/chimp-snap), which also publishes a SHA-256 in latest.json.
+FD_SNAPSHOT_MIRROR="https://snapshots.chimpions.art/mainnet,https://snapshots.avorio.network/mainnet-beta"
 FD_SNAPSHOT_STREAMS="8"
 # The file is fetched in pieces of this size, each retried on its own, so one
 # dropped connection costs a piece and not the whole download.
@@ -519,7 +521,7 @@ fi
 EOF
 }
 
-# fd_render_snapshot_prefetch <mirror url> <firedancer snapshot dir> <user>
+# fd_render_snapshot_prefetch <mirror urls> <firedancer snapshot dir> <user>
 #                             <config> <log> <agave snapshot dir or ""> <agave rpc port or "none">
 # Shell text for root that downloads the current full snapshot from an HTTP
 # mirror into Firedancer's snapshot directory. The start that follows then loads
@@ -530,11 +532,17 @@ EOF
 #
 # It downloads only when it has to: Firedancer makes no snapshots of its own, so
 # the one on disk is usable exactly when it is the full snapshot the cluster is
-# on now. The mirror is a third party, so its file is taken only when a
-# validator on the config's snapshot allow list serves a full snapshot with the
-# same slot and hash; that also means those peers have incrementals built on it,
-# which is what makes Firedancer use the local file. The check is on the name:
-# the bytes are not verified here.
+# on now. A mirror's file is taken only when a validator on the config's
+# snapshot allow list serves a full snapshot with the same slot and hash; that
+# also means those peers have incrementals built on it, which is what makes
+# Firedancer use the local file. That check is on the name.
+#
+# The mirrors are a comma-separated list. Each is asked what it serves, and the
+# newest snapshot the trusted validators vouch for is fetched from the first
+# mirror that can deliver it. The downloaded file is then checked against the
+# SHA-256 that mirror publishes in <mirror>/latest.json, when it publishes one.
+# That catches a damaged or misassembled file; it does not make the mirror
+# trusted, since the checksum comes from the mirror too.
 #
 # The file comes in pieces, several at a time, each written straight to its
 # place and retried by itself. Any failure, or running past the deadline, leaves
@@ -559,7 +567,7 @@ EOF
 # short-lived. With a name, only when the mirror still serves that file.
 pf_resolve() {
   local u n
-  u=$(curl -sS --connect-timeout 5 -m 20 -A curl -o /dev/null -w '%{redirect_url}' "${PF_MIRROR}/snapshot.tar.bz2" 2>/dev/null || true)
+  u=$(curl -sS --connect-timeout 5 -m 20 -A curl -o /dev/null -w '%{redirect_url}' "${PF_FROM}/snapshot.tar.bz2" 2>/dev/null || true)
   n=${u%%\?*}; n=${n##*/}
   [ -n "$u" ] || return 1
   [ -z "$1" ] || [ "$n" = "$1" ] || return 1
@@ -595,33 +603,15 @@ pf_worker() {
   done
 }
 
-pf_main() {
-  local url name slot have allow peers k a rpc got asked=0 agree=0 avail stage w pid pids="" ok=true keep f b s
-  if ! url=$(pf_resolve ""); then
-    echo "snapshot pre-download: ${PF_MIRROR} did not answer — skipped"
-    return 0
-  fi
-  name=${url%%\?*}; name=${name##*/}
-  if ! printf '%s' "$name" | grep -Eq '^snapshot-[0-9]+-[1-9A-HJ-NP-Za-km-z]{32,44}\.tar\.zst$'; then
-    echo "snapshot pre-download: ${PF_MIRROR} named no snapshot — skipped"
-    return 0
-  fi
-  slot=$(printf '%s' "$name" | cut -d- -f2)
-  have=$(cd "$PF_TO" 2>/dev/null && ls snapshot-*.tar.zst 2>/dev/null | sort -t- -k2,2n | tail -1 | cut -d- -f2)
-  if [ "${have:-0}" -ge "$slot" ]; then
-    echo "snapshot pre-download: the full snapshot at slot ${have} is already on disk — nothing to fetch"
-    return 0
-  fi
-  if [ -n "$PF_AGAVE" ] && ls "$PF_AGAVE"/snapshot-"$slot"-*.tar.zst >/dev/null 2>&1; then
-    echo "snapshot pre-download: Agave already holds the full snapshot at slot ${slot} — it is handed over instead"
-    return 0
-  fi
-
-  # Where the trusted validators serve snapshots: Firedancer logs each one's RPC
-  # address. Before its first run, Agave's own RPC knows them; on a host that
-  # has run neither, a public RPC endpoint does.
+# pf_peers — where the trusted validators serve snapshots, worked out once into
+# PF_PEERS: Firedancer logs each one's RPC address. Before its first run,
+# Agave's own RPC knows them; on a host that has run neither, a public RPC
+# endpoint does.
+pf_peers() {
+  [ -z "${PF_PEERS_DONE:-}" ] || return 0
+  PF_PEERS_DONE=1
+  local allow k a rpc peers=""
   allow=$(sed -n '/allow_list = \[/,/\]/p' "$PF_CONFIG" 2>/dev/null | grep -oE '[1-9A-HJ-NP-Za-km-z]{32,44}' || true)
-  peers=""
   for k in $allow; do
     a=$(grep -a "allowed gossip peer added with public key \`$k\`" "$PF_LOG" 2>/dev/null | tail -1 | sed -nE 's/.*RPC address `([0-9.]+:[0-9]+)`.*/\1/p')
     [ -n "$a" ] && peers="$peers $a"
@@ -640,36 +630,65 @@ except Exception:
     nodes = []
 print(" ".join(n["rpc"] for n in nodes if n.get("pubkey") in allow and re.fullmatch(r"[0-9.]+:[0-9]+", n.get("rpc") or "")))' 2>/dev/null || true)
   done
-  for a in $peers; do
+  PF_PEERS="$peers"
+}
+
+# pf_vouched <name> — true when a trusted validator serves a full snapshot of
+# that name. PF_ASKED is how many answered, PF_AGREE how many serve it.
+pf_vouched() {
+  local a got
+  pf_peers
+  PF_ASKED=0; PF_AGREE=0
+  for a in $PF_PEERS; do
     got=$(curl -sS --connect-timeout 5 -m 6 -o /dev/null -r 0-0 -w '%{redirect_url}' "http://${a}/snapshot.tar.bz2" 2>/dev/null || true)
     got=${got##*/}
-    [ -n "$got" ] && asked=$((asked + 1))
-    [ "$got" = "$name" ] && agree=$((agree + 1))
+    [ -n "$got" ] && PF_ASKED=$((PF_ASKED + 1))
+    [ "$got" = "$1" ] && PF_AGREE=$((PF_AGREE + 1))
   done
-  if [ "$agree" -lt 1 ]; then
-    echo "snapshot pre-download: no trusted validator serves ${name} (${asked} answered) — not taking it from the mirror"
-    return 0
-  fi
-  echo "snapshot pre-download: ${agree} of ${asked} trusted validators serve ${name}"
+  [ "$PF_AGREE" -ge 1 ]
+}
 
-  PF_NAME="$name"
+# pf_published_sha <mirror> <name> — the SHA-256 the mirror publishes for that
+# file in <mirror>/latest.json, or nothing when it publishes none for it.
+pf_published_sha() {
+  curl -fsS --connect-timeout 5 -m 20 -A curl "$1/latest.json" 2>/dev/null | PF_WANT="$2" python3 -c '
+import json, os, re, sys
+try:
+    full = json.load(sys.stdin)["full"]
+    sha = full["sha256"]
+    if full["name"] == os.environ["PF_WANT"] and re.fullmatch(r"[0-9a-f]{64}", sha):
+        print(sha)
+except Exception:
+    pass' 2>/dev/null || true
+}
+
+# pf_fetch <mirror> <name> — download that file from that mirror into the
+# snapshot directory. False, with nothing left behind, when it does not get
+# there whole.
+pf_fetch() {
+  local m="$1" name="$2" url sha got avail stage w pid pids="" ok=true keep f b s
+  PF_FROM="$m"; PF_NAME="$name"
+  if ! url=$(pf_resolve "$name"); then
+    echo "snapshot pre-download: ${m} no longer serves ${name} — skipped"
+    return 1
+  fi
   PF_SIZE=$(curl -sS --connect-timeout 5 -m 20 -A curl -r 0-0 -o /dev/null -D - "$url" 2>/dev/null | tr -d '\r' | sed -nE 's/^[Cc]ontent-[Rr]ange: bytes 0-0\/([0-9]+)$/\1/p')
   if [ -z "$PF_SIZE" ]; then
-    echo "snapshot pre-download: the mirror does not serve byte ranges — skipped"
-    return 0
+    echo "snapshot pre-download: ${m} does not serve byte ranges — skipped"
+    return 1
   fi
   avail=$(df -Pk "$PF_TO" | awk 'NR==2 {print $4}')
   if [ "$avail" -lt $((PF_SIZE / 1024 * 11 / 10)) ]; then
     echo "snapshot pre-download: not enough room in ${PF_TO} for $((PF_SIZE / 1073741824)) GiB — skipped"
-    return 0
+    return 1
   fi
+  sha=$(pf_published_sha "$m" "$name")
 
   stage="${PF_TO}.fetch"
   rm -rf "$stage"; mkdir -p "$stage"
   PF_FILE="${stage}/${name}"
   PF_CHUNK=$((PF_CHUNK_MB * 1048576))
   PF_NCHUNKS=$(( (PF_SIZE + PF_CHUNK - 1) / PF_CHUNK ))
-  PF_DEADLINE_AT=$(( $(date +%s) + PF_DEADLINE ))
   : > "$PF_FILE"
   trap 'kill $pids 2>/dev/null; rm -rf "$stage"; exit 0' TERM INT
   w=0
@@ -678,7 +697,7 @@ print(" ".join(n["rpc"] for n in nodes if n.get("pubkey") in allow and re.fullma
     pids="$pids $!"
     w=$((w + 1))
   done
-  echo "snapshot pre-download: fetching $((PF_SIZE / 1048576)) MB in ${PF_NCHUNKS} pieces, ${w} at a time"
+  echo "snapshot pre-download: fetching $((PF_SIZE / 1048576)) MB from ${m} in ${PF_NCHUNKS} pieces, ${w} at a time"
   while [ -n "$(jobs -rp)" ]; do
     sleep "${PF_PROGRESS_SECONDS:-15}"
     [ -n "$(jobs -rp)" ] && echo "  $(du -sm "$stage" | cut -f1) of $((PF_SIZE / 1048576)) MB"
@@ -691,8 +710,22 @@ print(" ".join(n["rpc"] for n in nodes if n.get("pubkey") in allow and re.fullma
   fi
   if ! $ok; then
     rm -rf "$stage"
-    echo "snapshot pre-download: the download did not complete — discarded, Firedancer downloads from its peers"
-    return 0
+    echo "snapshot pre-download: the download from ${m} did not complete — discarded"
+    return 1
+  fi
+  # Every byte, against what the mirror says it uploaded: a piece that landed
+  # wrong or a file damaged on the way is caught here and not an hour into a load.
+  if [ -n "$sha" ]; then
+    echo "snapshot pre-download: checking the file against the SHA-256 ${m} publishes for it"
+    got=$(sha256sum "$PF_FILE" 2>/dev/null | cut -d' ' -f1)
+    if [ "$got" != "$sha" ]; then
+      rm -rf "$stage"
+      echo "snapshot pre-download: the file does not match the SHA-256 ${m} publishes for it — discarded"
+      return 1
+    fi
+    echo "snapshot pre-download: the SHA-256 matches (${sha})"
+  else
+    echo "snapshot pre-download: ${m} publishes no SHA-256 for it — the bytes are not checked"
   fi
   chmod 600 "$PF_FILE"
   chown "${PF_USER}:$(id -gn "${PF_USER}")" "$PF_FILE"
@@ -711,12 +744,73 @@ print(" ".join(n["rpc"] for n in nodes if n.get("pubkey") in allow and re.fullma
       *) rm -f "$f" && echo "snapshot pre-download: removed ${b}, older than the last two full snapshots" ;;
     esac
   done
+  return 0
+}
+
+pf_main() {
+  local m url name slot n have tried=0 cands="" last="" vouched=false missed=false
+  # What each mirror names. The newest is tried first, so a mirror that has not
+  # caught up with the cluster does not stand in the way of one that has;
+  # mirrors that name the same snapshot are tried in the order they were given.
+  for m in $(printf '%s' "$PF_MIRROR" | tr ',' ' '); do
+    tried=$((tried + 1))
+    PF_FROM="$m"
+    if ! url=$(pf_resolve ""); then
+      echo "snapshot pre-download: ${m} did not answer — skipped"
+      continue
+    fi
+    name=${url%%\?*}; name=${name##*/}
+    if ! printf '%s' "$name" | grep -Eq '^snapshot-[0-9]+-[1-9A-HJ-NP-Za-km-z]{32,44}\.tar\.zst$'; then
+      echo "snapshot pre-download: ${m} named no snapshot — skipped"
+      continue
+    fi
+    cands="${cands}$(printf '%s' "$name" | cut -d- -f2) ${tried} ${m} ${name}
+"
+  done
+  have=$(cd "$PF_TO" 2>/dev/null && ls snapshot-*.tar.zst 2>/dev/null | sort -t- -k2,2n | tail -1 | cut -d- -f2)
+  # One deadline for all of it, however many mirrors are tried: the unit's start
+  # timeout is set from it.
+  PF_DEADLINE_AT=$(( $(date +%s) + PF_DEADLINE ))
+  while read -r slot n m name <&9; do
+    [ -n "$name" ] || continue
+    # What is on disk is current unless a newer one the trusted validators
+    # serve was named above and could not be fetched.
+    if [ "${have:-0}" -ge "$slot" ]; then
+      $missed && break
+      echo "snapshot pre-download: the full snapshot at slot ${have} is already on disk — nothing to fetch"
+      return 0
+    fi
+    if [ -n "$PF_AGAVE" ] && ls "$PF_AGAVE"/snapshot-"$slot"-*.tar.zst >/dev/null 2>&1; then
+      $missed && break
+      echo "snapshot pre-download: Agave already holds the full snapshot at slot ${slot} — it is handed over instead"
+      return 0
+    fi
+    if [ "$name" != "$last" ]; then
+      last="$name"; vouched=false
+      if pf_vouched "$name"; then
+        vouched=true
+        echo "snapshot pre-download: ${PF_AGREE} of ${PF_ASKED} trusted validators serve ${name}"
+      fi
+    fi
+    if ! $vouched; then
+      echo "snapshot pre-download: no trusted validator serves ${name} (${PF_ASKED} answered) — not taking it from ${m}"
+      continue
+    fi
+    missed=true
+    pf_fetch "$m" "$name" && return 0
+  done 9<<CANDS
+$(printf '%s' "$cands" | sort -k1,1nr -k2,2n)
+CANDS
+  if [ "$tried" -gt 1 ]; then
+    echo "snapshot pre-download: none of the ${tried} mirrors gave a current snapshot — Firedancer downloads from its peers"
+  fi
+  return 0
 }
 pf_main || echo "snapshot pre-download: failed — Firedancer downloads from its peers"
 EOF
 }
 
-# fd_render_prefetch_install <on|off> <mirror url> <firedancer snapshot dir>
+# fd_render_prefetch_install <on|off> <mirror urls> <firedancer snapshot dir>
 #                            <user> <config> <log>
 # Root shell text that installs the pre-download as the script the unit runs
 # before each start, or takes it away. The script is root's: the unit runs it
@@ -739,7 +833,56 @@ FDPREFETCHEOF
 chown root:root ${FD_PREFETCH_SCRIPT}.new
 chmod 755 ${FD_PREFETCH_SCRIPT}.new
 mv ${FD_PREFETCH_SCRIPT}.new ${FD_PREFETCH_SCRIPT}
-echo "pre-start snapshot download installed: ${FD_PREFETCH_SCRIPT} (mirror $2)"
+echo "pre-start snapshot download installed: ${FD_PREFETCH_SCRIPT} (from ${2//,/, then })"
+EOF
+}
+
+# fd_render_restart <line to print when it cannot be started>
+# Root shell text that restarts firedancer.service as a stop, a wait, and a
+# start. A plain "systemctl restart" starts the new binary the moment the old
+# one is told to stop. A release that sizes the huge page mounts differently
+# has to unmount them first, and that fails while anything of the old run still
+# holds them: the start fails, and the unit's own Restart= brings it up half a
+# minute later, after the script has already reported a failure.
+#
+# So the processes of the running unit are noted, the unit is stopped, and the
+# start waits for them to be gone. A start that fails all the same is tried
+# again a few times, since "configure" fails within a second and before
+# anything is downloaded.
+fd_render_restart() {
+  cat <<EOF
+FD_BACK_HINT="$1"
+EOF
+  cat <<'EOF'
+fd_cg=$(systemctl show -p ControlGroup --value firedancer 2>/dev/null || true)
+fd_old=""
+case "$fd_cg" in ""|/) ;; *) fd_old=$(cat "/sys/fs/cgroup${fd_cg}/cgroup.procs" 2>/dev/null || true) ;; esac
+systemctl stop firedancer || true
+fd_i=0
+while [ "$fd_i" -lt "${FD_EXIT_WAIT:-60}" ]; do
+  fd_alive=false
+  for fd_p in $fd_old; do
+    if [ -d "/proc/$fd_p" ]; then fd_alive=true; break; fi
+  done
+  $fd_alive || break
+  sleep 1; fd_i=$((fd_i + 1))
+done
+fd_started=false
+for fd_try in 1 2 3 4; do
+  systemctl reset-failed firedancer 2>/dev/null || true
+  if systemctl start firedancer; then fd_started=true; break; fi
+  if [ "$fd_try" -lt 4 ]; then
+    echo "firedancer.service did not start (attempt ${fd_try} of 4) — trying again in ${FD_START_RETRY_SECONDS:-5} seconds"
+    sleep "${FD_START_RETRY_SECONDS:-5}"
+  fi
+done
+if ! $fd_started; then
+  echo "firedancer.service failed to start:"
+  journalctl -u firedancer --no-pager -n 25
+  echo "$FD_BACK_HINT"
+  exit 1
+fi
+echo "firedancer.service restarted"
 EOF
 }
 

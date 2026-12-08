@@ -203,11 +203,22 @@ Things that change on Firedancer:
   a current one on disk first, while the validator still runs:
   - `cutover` links Agave's newest full snapshot and incremental into Firedancer's
     snapshot directory.
-  - `cutover` and `upgrade` fetch the current full snapshot from an HTTP mirror
-    (`--snapshot-mirror`, default `https://snapshots.avorio.network/mainnet-beta`), when
-    it is newer than what is on disk. The mirror is a third party: its file is taken
+  - `cutover` and `upgrade` fetch the current full snapshot from an HTTP mirror, when
+    it is newer than what is on disk. `--snapshot-mirror` takes one or several,
+    separated by commas; the default is our own, `https://snapshots.chimpions.art/mainnet`
+    ([chimp-snap](https://github.com/TheChimpions/chimp-snap)), then
+    `https://snapshots.avorio.network/mainnet-beta`. Each is asked what it serves, and the
+    newest snapshot is fetched from the first mirror that can deliver it, so one that is
+    down or a snapshot behind does not stand in the way. A mirror's file is taken
     only when a validator on the snapshot allow list serves a full snapshot with the
-    same slot and hash. That check is on the name, not the bytes.
+    same slot and hash. The downloaded file is then checked against the SHA-256 the
+    mirror publishes in `latest.json`, when it publishes one (ours does): a file that
+    does not match is discarded. That catches a damaged download; the trust still
+    comes from the allow list, since the checksum is the mirror's own. When this does not
+    leave a current snapshot on disk (the mirrors are down, no trusted validator serves
+    their file, the download did not finish or did not match its checksum), they say why and ask again before anything
+    is stopped, because the restart then takes about an hour instead of minutes. `--yes`
+    goes on without asking.
   - **Every start of `firedancer.service` does the same**, as a pre-start step
     (`/usr/local/sbin/firedancer-snapshot-prefetch`, root's file). That is what covers a
     crash, a reboot, or a restart nobody planned: without it such a start is the hour's

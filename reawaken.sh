@@ -171,9 +171,11 @@ Config (stage):
   --snapshot-allow-any          Take snapshots from any gossip peer (Firedancer's
                                 default). Without it, a validator.sh with three or
                                 more --known-validator keeps to exactly those
-  --snapshot-mirror <url>       Where the full snapshot is fetched from when the one on
+  --snapshot-mirror <url,...>   Where the full snapshot is fetched from when the one on
                                 disk is too old: by cutover and upgrade before the
-                                restart, and by the unit before every start.
+                                restart, and by the unit before every start. Several,
+                                separated by commas, are tried in that order; the file
+                                is checked against the SHA-256 a mirror publishes.
                                 Default: ${FD_SNAPSHOT_MIRROR}
   --no-snapshot-prefetch        Do not fetch it; Firedancer downloads from its peers.
                                 With stage or unit: leave the pre-start step out
@@ -477,7 +479,14 @@ required_gigantic_pages() { sed -n 's/.*Required Gigantic Pages *\([0-9][0-9]*\)
 # fetch the current full snapshot from the mirror into Firedancer's snapshot
 # directory, so the start that follows loads it from disk instead of spending
 # an hour downloading it. See fd_render_snapshot_prefetch for what it checks.
+#
+# The step itself never fails, so what it reported is read back: when it did not
+# leave a current full snapshot on disk, PREFETCH_MISSED holds why, and the
+# caller asks before it restarts (fd_prefetch_missed_ask). Empty otherwise, and
+# when the pre-download is off, which the operator chose.
+PREFETCH_MISSED=""
 fd_prefetch_snapshot() {
+  PREFETCH_MISSED=""
   $SNAPSHOT_PREFETCH || return 0
   local cfg snaps log user mirror="${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR}"
   cfg=$(probe "cat ${FD_CONFIG}")
@@ -486,13 +495,35 @@ fd_prefetch_snapshot() {
   user=$(fd_toml_get "$cfg" "user")
   [[ -z "$snaps" || -z "$user" ]] && return 0
   if $DRY_RUN; then
-    echo "[DRY RUN] pre-download the full snapshot from ${mirror} into ${snaps}, if a trusted validator serves the same one"
+    echo "[DRY RUN] pre-download the full snapshot from ${MIRROR_TEXT} into ${snaps}, if a trusted validator serves the same one"
     return 0
   fi
-  log_info "Pre-downloading the full snapshot from ${mirror} — the validator keeps running"
-  root_script <<SCRIPT
+  log_info "Pre-downloading the full snapshot from ${MIRROR_TEXT} — the validator keeps running"
+  # Shown as it comes (the download reports its progress) and kept, to read the result from
+  local out
+  exec 3>&1
+  out=$(root_script <<SCRIPT | tee /dev/fd/3 || true
 $(fd_render_snapshot_prefetch "$mirror" "$snaps" "$user" "$FD_CONFIG" "$log" "${1:-}" "$(fd_vsh_flag "$VSH" "--rpc-port")")
 SCRIPT
+  )
+  exec 3>&-
+  grep -Eq "^snapshot pre-download: (.* is already on disk|.* is handed over instead|.* is in ${snaps})" <<<"$out" && return 0
+  PREFETCH_MISSED=$(sed -n 's/^snapshot pre-download: //p' <<<"$out" | tail -1)
+  PREFETCH_MISSED="${PREFETCH_MISSED:-the step on ${SOL_HOST} did not report a result}"
+}
+
+# fd_prefetch_missed_ask <question> — after fd_prefetch_snapshot. When the full
+# snapshot could not be put on disk, the restart takes about an hour instead of
+# minutes, so the operator decides again with that known. Nothing has been
+# stopped yet. Returns 1 when they do not go on.
+fd_prefetch_missed_ask() {
+  [[ -n "$PREFETCH_MISSED" ]] || return 0
+  echo ""
+  log_warn "The full snapshot was not pre-downloaded: ${PREFETCH_MISSED}"
+  log_warn "Firedancer will download it from its peers after it starts, so the validator is"
+  log_warn "not voting for about an hour instead of a few minutes. Nothing has been stopped yet;"
+  log_warn "running this again later, once a mirror serves the snapshot, avoids that."
+  confirm "$1"
 }
 
 # Runs 'firedancer mem' on a config file and prints its output. That command
@@ -618,6 +649,9 @@ if ! $FD_MAINNET && $SNAPSHOT_PREFETCH && [[ -z "$SNAPSHOT_MIRROR" ]]; then
   SNAPSHOT_PREFETCH=false
   log_info "Not a mainnet validator.sh: no snapshot pre-download (the default mirror is mainnet's). --snapshot-mirror <url> names one for this cluster"
 fi
+# The mirrors as they are shown: "a, then b"
+MIRROR_TEXT="${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR}"
+MIRROR_TEXT="${MIRROR_TEXT//,/, then }"
 
 # Which keys these paths really are: identity.json is usually a symlink that
 # decides whether this host is the staked validator or a spare.
@@ -694,7 +728,7 @@ if [[ "$MODE" == "unit" ]]; then
   UNIT_TEXT="$(fd_render_unit "$FD_BIN" "$FD_CONFIG" "$AGAVE_SERVICE" "$UNIT_PREFETCH")"
   if $DRY_RUN; then
     if [[ "$UNIT_PREFETCH" == on ]]; then
-      echo "[DRY RUN] install ${FD_PREFETCH_SCRIPT}: before each start, fetch the full snapshot from ${UNIT_MIRROR} into ${UNIT_SNAPS} when the one on disk is too old"
+      echo "[DRY RUN] install ${FD_PREFETCH_SCRIPT}: before each start, fetch the full snapshot from ${MIRROR_TEXT} into ${UNIT_SNAPS} when the one on disk is too old"
     else
       echo "[DRY RUN] remove ${FD_PREFETCH_SCRIPT}"
     fi
@@ -826,10 +860,11 @@ $(fd_render_snapshot_seed "$AGAVE_SNAPSHOTS" "$FD_SNAPSHOTS_DIR" "$FD_USER")"
   log_warn "Firedancer loads a snapshot on every start, so the validator is not voting until"
   log_warn "that has loaded and it has caught up. Agave's newest one in ${AGAVE_SNAPSHOTS}"
   log_warn "is handed over, or the current one is fetched first while ${RUNNING} still runs;"
-  log_warn "if neither can be done, the start downloads it (about an hour)."
+  log_warn "if the fetch cannot be done, the start downloads it (about an hour) and you are asked again first."
   confirm "Cut ${SOL_HOST} over to Firedancer?" || { log_info "Nothing changed"; exit 0; }
 
   fd_prefetch_snapshot "$AGAVE_SNAPSHOTS"
+  fd_prefetch_missed_ask "Cut ${SOL_HOST} over to Firedancer anyway?" || { log_info "Nothing changed"; exit 0; }
 
   if [[ "$(fact agave_active)" == "active" ]] && ! $NOW; then
     WINDOW_ARGS="wait-for-restart-window --min-idle-time ${MIN_IDLE_TIME} --max-delinquent-stake ${MAX_DELINQUENT_STAKE}"
@@ -1065,7 +1100,7 @@ fd_restart_onto() {
       echo "[DRY RUN] ${wait_bin} wait --min-idle-seconds $((MIN_IDLE_TIME * 60))"
     fi
     echo "[DRY RUN] perch maint restart ${PERCH_DEADLINE_FIREDANCER}, if the host runs perch"
-    echo "[DRY RUN] systemctl restart firedancer (onto ${label})"
+    echo "[DRY RUN] systemctl stop firedancer, then start it once its processes are gone (onto ${label})"
     [[ -n "$FD_SWITCH" ]] && echo "[DRY RUN] point perch at where Firedancer's metrics are now, if the host runs perch ${PERCH_FIREDANCER_MIN} or newer"
     return 0
   fi
@@ -1075,7 +1110,7 @@ fd_restart_onto() {
   log_warn "  identity          ${IDENTITY_LABEL}"
   log_warn "Firedancer loads a snapshot on every start, so the validator is not voting until"
   log_warn "that has loaded and it has caught up. The full snapshot is fetched first, while it"
-  log_warn "still runs; if that cannot be done, the start downloads it (about an hour)."
+  log_warn "still runs; if that cannot be done, the start downloads it (about an hour) and you are asked again first."
   if ! confirm "Restart Firedancer on ${SOL_HOST}?"; then
     log_warn "Not restarted. ${label} is staged and is what the next start runs;"
     log_warn "  ${back_hint}"
@@ -1083,6 +1118,11 @@ fd_restart_onto() {
   fi
 
   fd_prefetch_snapshot ""
+  if ! fd_prefetch_missed_ask "Restart Firedancer on ${SOL_HOST} anyway?"; then
+    log_warn "Not restarted. ${label} is staged and is what the next start runs;"
+    log_warn "  ${back_hint}"
+    return 0
+  fi
 
   if [[ "$(fact fd_active)" == "active" ]] && ! $NOW; then
     log_info "Waiting for a window with no leader slot within ${MIN_IDLE_TIME} minutes"
@@ -1099,14 +1139,7 @@ $(perch_maint_cmd "$SOL_USER" "$PERCH_DEADLINE_FIREDANCER" root)
 ${log_step}
 $(fd_render_nofile_sysctl)
 systemctl daemon-reload
-systemctl reset-failed firedancer 2>/dev/null || true
-if ! systemctl restart firedancer; then
-  echo "firedancer.service failed to start:"
-  journalctl -u firedancer --no-pager -n 25
-  echo "${back_hint}"
-  exit 1
-fi
-echo "firedancer.service restarted"
+$(fd_render_restart "$back_hint")
 ${perch_step}
 SCRIPT
 
@@ -1476,7 +1509,7 @@ if $DRY_RUN; then
   echo "[DRY RUN] ${FD_UNIT} would be:"
   if $SNAPSHOT_PREFETCH; then
     fd_render_unit "$FD_BIN" "$FD_CONFIG" "$AGAVE_SERVICE" on
-    echo "[DRY RUN] ${FD_PREFETCH_SCRIPT}: before each start, fetch the full snapshot from ${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR} into ${FDC_SNAPSHOTS} when the one on disk is too old"
+    echo "[DRY RUN] ${FD_PREFETCH_SCRIPT}: before each start, fetch the full snapshot from ${MIRROR_TEXT} into ${FDC_SNAPSHOTS} when the one on disk is too old"
   else
     fd_render_unit "$FD_BIN" "$FD_CONFIG" "$AGAVE_SERVICE" off
   fi
