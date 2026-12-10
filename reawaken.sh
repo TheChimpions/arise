@@ -735,6 +735,7 @@ if [[ "$MODE" == "unit" ]]; then
     else
       echo "[DRY RUN] remove ${FD_PREFETCH_SCRIPT}"
     fi
+    echo "[DRY RUN] write ${NEEDRESTART_FILE}: package upgrades do not restart the validator"
     echo "[DRY RUN] ${FD_UNIT} would be:"
     echo "$UNIT_TEXT"
     echo "[DRY RUN] systemctl daemon-reload — Firedancer is not restarted"
@@ -745,6 +746,7 @@ if [[ "$MODE" == "unit" ]]; then
   root_script <<SCRIPT
 set -e
 $(fd_render_prefetch_install "$UNIT_PREFETCH" "$UNIT_MIRROR" "$UNIT_SNAPS" "$UNIT_USER" "$FD_CONFIG" "$UNIT_LOG")
+$(render_needrestart_exclude "$AGAVE_SERVICE")
 cat > ${FD_UNIT} <<'UNITEOF'
 ${UNIT_TEXT}
 UNITEOF
@@ -938,6 +940,7 @@ done
 
 ${LOGROTATE_STEP}
 $(fd_render_nofile_sysctl)
+$(render_needrestart_exclude "$AGAVE_SERVICE")
 
 # Everything that follows Agave is done before Firedancer starts, so that a
 # start which needs a reboot leaves nothing to come back for. rollback undoes both.
@@ -1141,6 +1144,7 @@ ${wait_step}
 $(perch_maint_cmd "$SOL_USER" "$PERCH_DEADLINE_FIREDANCER" root)
 ${log_step}
 $(fd_render_nofile_sysctl)
+$(render_needrestart_exclude "$AGAVE_SERVICE")
 systemctl daemon-reload
 $(fd_render_restart "$back_hint")
 ${perch_step}
@@ -1744,6 +1748,7 @@ ${UNIT_TEXT}
 UNITEOF
 $(fd_render_logrotate_install "$FDC_LOG")
 $(fd_render_nofile_sysctl)
+$(render_needrestart_exclude "$AGAVE_SERVICE")
 systemctl daemon-reload
 echo "firedancer.service installed — enabled: \$(systemctl is-enabled firedancer 2>/dev/null || true)"
 

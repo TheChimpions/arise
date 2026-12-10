@@ -120,7 +120,7 @@ ARISE_FLAGS_NAME=".arise-flags"
 RE_ARISE_FLAG='^--[a-z][a-z0-9-]*$'
 RE_ARISE_FLAG_VALUE='^[A-Za-z0-9._:/@=,+-]+$'
 ARISE_FLAGS_NOT_KEPT=" --host --ssh-key --host-key-fingerprint --root-user --admin-user --identity \
---restart --dry-run --confirm-format --min-idle-time --max-delinquent-stake --github-ssh-key \
+--restart --start --dry-run --confirm-format --min-idle-time --max-delinquent-stake --github-ssh-key \
 --metrics-config --hexis-jup-key --hexis-metrics-config \
 --hexis-binary --hexis-setup-binary --hexis-config --hexis-signer --fd-binary --concorde-tables "
 

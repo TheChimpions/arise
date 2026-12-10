@@ -450,6 +450,13 @@ if [[ "$(probe "echo ok")" != *ok* ]]; then
   exit 1
 fi
 
+# An upgrade here often needs no root, so the rule is not written for it: say
+# how instead. See render_needrestart_exclude.
+if [[ "$(probe "$(needrestart_missing_cmd)")" == *missing* ]]; then
+  log_warn "Package upgrades can restart the validator on ${SOL_HOST}: needrestart is installed and ${NEEDRESTART_FILE} is not there."
+  log_warn "As root on the host:  mkdir -p $(dirname "$NEEDRESTART_FILE") && echo '\$nrconf{override_rc}{qr(^(sol|firedancer)\\.service\$)} = 0;' > ${NEEDRESTART_FILE}"
+fi
+
 VALIDATOR_SH_EXISTS=$(probe "test -f ${VALIDATOR_SH} && echo yes || echo no")
 if [[ "$VALIDATOR_SH_EXISTS" != "yes" ]]; then
   log_error "No validator startup script at ${VALIDATOR_SH} — pass --validator-script"

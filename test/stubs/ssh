@@ -54,6 +54,13 @@ respond() {   # <file> <text to match>
       [[ "$output" == "@fail" ]] && exit 1
       # "@exit N" makes it end with that status instead
       [[ "$output" == "@exit "* ]] && exit "${output#@exit }"
+      # "@count" prints how many times this response has been given: a value
+      # that is different on every call, such as a boot id across a reboot
+      if [[ "$output" == "@count" ]]; then
+        printf 'x\n' >> "$1.count"
+        wc -l < "$1.count" | tr -d ' '
+        return 0
+      fi
       [[ -n "$output" ]] && printf '%b\n' "$output"
       return 0
     fi

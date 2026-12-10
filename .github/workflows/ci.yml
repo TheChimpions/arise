@@ -20,6 +20,7 @@ jobs:
         run: |
           bash -n arise.sh
           bash -n ascend.sh
+          bash -n exchange.sh
           bash -n reawaken.sh
           bash -n system.sh
           bash -n lib/hexis.sh
@@ -50,7 +51,7 @@ jobs:
 
       - name: Help flag prints usage and exits 0
         run: |
-          for script in arise.sh ascend.sh reawaken.sh system.sh; do
+          for script in arise.sh ascend.sh exchange.sh reawaken.sh system.sh; do
             ./"$script" -h | grep -q "Usage:"
           done
 

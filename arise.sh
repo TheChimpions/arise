@@ -47,7 +47,7 @@ set -euo pipefail
 
 # Shared libraries: Hexis defaults, logging and rendering; remote execution
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib"
-for lib in hexis.sh remote.sh; do
+for lib in hexis.sh firedancer.sh remote.sh; do
   if [[ ! -f "$LIB_DIR/$lib" ]]; then
     echo "Missing $LIB_DIR/$lib — run this from a checkout, not as a lone copied file" >&2
     exit 1
@@ -55,6 +55,8 @@ for lib in hexis.sh remote.sh; do
 done
 # shellcheck source=lib/hexis.sh
 source "$LIB_DIR/hexis.sh"
+# shellcheck source=lib/firedancer.sh
+source "$LIB_DIR/firedancer.sh"   # the snapshot pre-download, shared with reawaken.sh
 # shellcheck source=lib/remote.sh
 source "$LIB_DIR/remote.sh"
 
@@ -77,6 +79,14 @@ VOTE_ACCOUNT=""
 COMMISSION_BPS=""
 SOL_USER="sol"
 JITO_REGION=""
+# --bam: connect to a Jito BAM node. BAM_URL is the node; empty means the one
+# for the Jito region.
+ENABLE_BAM=false
+# The first snapshot comes from a mirror, checked against the known validators,
+# when the host has none: minutes, where the download from a peer takes far longer.
+SNAPSHOT_PREFETCH=true
+SNAPSHOT_MIRROR=""
+BAM_URL=""
 
 # Which validator client to install.
 #   jito       — Jito-Solana, built from the public repo (default)
@@ -102,6 +112,7 @@ FD_CONCORDE_TABLES=""        # local copy of the Concorde config tables (instead
 # client switch. --restart finishes it: wait for a restart window, then move
 # the running validator onto what was just installed.
 RESTART=false
+START=false           # --start: bring a new validator up at the end of the run
 MIN_IDLE_TIME="20"
 MAX_DELINQUENT_STAKE="5"
 WINDOW_ARGS=()               # the two above, only when given — passed on to reawaken.sh
@@ -180,6 +191,24 @@ TESTNET_REGIONS=(
   "new-york|https://ny.testnet.block-engine.jito.wtf|64.130.35.224:1002|ntp.dallas.jito.wtf"
 )
 
+# The BAM node of a Jito region, as published 2026-12-09 at
+# https://bam.dev/validators/ — http://<code>.<network>.bam.jito.wtf. BAM has
+# more cities than the Block Engine; these are the ones a region here maps to.
+bam_region_code() {
+  case "$1" in
+    amsterdam)      echo "ams" ;;
+    dallas)         echo "dfw" ;;
+    dublin)         echo "dub" ;;
+    frankfurt)      echo "fra" ;;
+    london)         echo "lon" ;;
+    new-york)       echo "ewr" ;;
+    salt-lake-city) echo "slc" ;;
+    singapore)      echo "sin" ;;
+    tokyo)          echo "tyo" ;;
+    *) return 1 ;;
+  esac
+}
+
 die() { log_error "$*"; exit 1; }
 
 
@@ -240,6 +269,15 @@ Validator client:
                                 binary, so the source build is skipped and the
                                 prebuilt Solana CLI is installed instead
 
+Starting a new validator:
+  The service is enabled and left stopped, for you to look validator.sh over.
+  --start                       Start it at the end of the run. A server that
+                                needs a reboot after the package upgrades is
+                                rebooted first, and the service comes up with
+                                it. Does nothing where a validator already runs
+                                (that is --restart). Not for Firedancer, which
+                                reawaken.sh cutover starts
+
 Changing client or version on a host that already runs a validator:
   Run this script again with the same flags and the new --client (and
   --client-version, --hexis, --fd-tag ...). The new client is installed next to
@@ -264,6 +302,12 @@ Optional:
                                 Mainnet: amsterdam, dublin, frankfurt, london,
                                          new-york, salt-lake-city, singapore, tokyo
                                 Testnet: dallas, new-york
+  --bam                         Connect to Jito BAM (--client jito only): adds
+                                --bam-url to validator.sh, with the BAM node of the
+                                Jito region, or Jito's nearest-node address when
+                                there is no region. The Block Engine flags stay.
+  --bam-url <url>               The same, with this BAM node instead
+                                (e.g. http://fra.mainnet.bam.jito.wtf)
   --ledger-disk <device>        Block device for ledger (e.g., /dev/nvme0n1)
                                 Disables auto-disk detection when specified
   --accounts-disk <device>      Block device for accounts (e.g., /dev/nvme1n1)
@@ -273,6 +317,14 @@ Optional:
   --swap-size <size>            Swap file size (default: 128G)
   --dry-run                     Print what would run. Makes no connection to the server.
   -h, --help                    Show this help
+
+First snapshot (mainnet, Jito and plain Agave; Firedancer gets its own from reawaken.sh):
+  A validator that is not running and holds no current full snapshot gets the
+  newest one from a mirror before it is first started, when one of its known
+  validators serves the same snapshot. The file is checked against the SHA-256
+  the mirror publishes. Any failure leaves it to the validator's own download.
+  --snapshot-mirror <url,...>   Mirrors, in order (default: ${FD_SNAPSHOT_MIRROR})
+  --no-snapshot-prefetch        Leave the first snapshot to the validator
 
 Monitoring (perch watchtower, installed by default):
   --no-perch                    Do not install perch
@@ -368,6 +420,8 @@ while [[ $# -gt 0 ]]; do
     --vote-account)   need_arg "$@"; VOTE_ACCOUNT="$2";   shift 2 ;;
     --commission-bps) need_arg "$@"; COMMISSION_BPS="$2"; shift 2 ;;
     --jito-region)    need_arg "$@"; JITO_REGION="$2";    shift 2 ;;
+    --bam)            ENABLE_BAM=true;                    shift ;;
+    --bam-url)        need_arg "$@"; ENABLE_BAM=true; BAM_URL="$2"; shift 2 ;;
     --client)         need_arg "$@"; CLIENT="$2";         shift 2 ;;
     --fd-tag)         need_arg "$@"; FD_TAG="$2";         shift 2 ;;
     --fd-binary)      need_arg "$@"; FD_BINARY="$2";      shift 2 ;;
@@ -377,6 +431,7 @@ while [[ $# -gt 0 ]]; do
     --client-repo|--jito-repo)       need_arg "$@"; CLIENT_REPO="$2";    shift 2 ;;
     --build-client|--build-jito)     BUILD_FORCED=true; shift ;;
     --restart)        RESTART=true;                 shift ;;
+    --start)          START=true;                   shift ;;
     --min-idle-time)  need_arg "$@"; MIN_IDLE_TIME="$2"; WINDOW_ARGS+=(--min-idle-time "$2"); shift 2 ;;
     --max-delinquent-stake) need_arg "$@"; MAX_DELINQUENT_STAKE="$2"; WINDOW_ARGS+=(--max-delinquent-stake "$2"); shift 2 ;;
     --github-ssh-key) need_arg "$@"; log_warn "--github-ssh-key is no longer used and was ignored: clients are built from public repos over HTTPS"; shift 2 ;;
@@ -419,6 +474,8 @@ while [[ $# -gt 0 ]]; do
     --disable-cpu-mitigations) DISABLE_CPU_MITIGATIONS=true; shift ;;
     --disable-auto-updates)    DISABLE_AUTO_UPDATES=true;    shift ;;
     --no-perch)       INSTALL_PERCH=false;          shift ;;
+    --snapshot-mirror)      need_arg "$@"; SNAPSHOT_MIRROR="$2"; shift 2 ;;
+    --no-snapshot-prefetch) SNAPSHOT_PREFETCH=false;     shift ;;
     --perch-version)  need_arg "$@"; PERCH_VERSION="$2";  shift 2 ;;
     --perch-label)    need_arg "$@"; PERCH_LABEL="$2";    shift 2 ;;
     --swap-size)      need_arg "$@"; SWAP_SIZE="$2";      shift 2 ;;
@@ -459,6 +516,7 @@ RE_SWAP='^[1-9][0-9]*[MG]$'
 RE_REF='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 RE_REPO='^https://[A-Za-z0-9._/-]+$'
 RE_REGION='^[a-z][a-z-]*$'
+RE_BAM_URL='^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$'
 RE_COORD='^-?[0-9]{1,3}(\.[0-9]+)?$'
 RE_SSH_PUBKEY='^[a-z0-9@.-]+ [A-Za-z0-9+/=]+$'
 
@@ -526,6 +584,20 @@ if [[ -n "$CLIENT_VERSION" ]]; then
 fi
 if [[ -n "$JITO_REGION" ]]; then
   [[ "$JITO_REGION" =~ $RE_REGION ]]  || die "--jito-region is not a valid region name: $JITO_REGION"
+fi
+if [[ -n "$SNAPSHOT_MIRROR" ]]; then
+  [[ "$SNAPSHOT_MIRROR" =~ ^https://[A-Za-z0-9._/-]+(,https://[A-Za-z0-9._/-]+)*$ ]] || die "--snapshot-mirror must be https:// URLs separated by commas: $SNAPSHOT_MIRROR"
+fi
+if $ENABLE_BAM; then
+  # Only the Jito client has --bam-url. The Hexis Concorde has no BAM at all.
+  case "$CLIENT" in
+    jito) ;;
+    firedancer) die "--bam needs --client jito: the Hexis Concorde has no BAM" ;;
+    *) die "--bam needs --client jito: ${CLIENT} has no --bam-url" ;;
+  esac
+  if [[ -n "$BAM_URL" ]]; then
+    [[ "$BAM_URL" =~ $RE_BAM_URL ]]   || die "--bam-url must be http(s)://<host>[:port]: $BAM_URL"
+  fi
 fi
 [[ "$MIN_IDLE_TIME" =~ ^[0-9]{1,4}$ ]]        || die "--min-idle-time must be a number of minutes: $MIN_IDLE_TIME"
 [[ "$MAX_DELINQUENT_STAKE" =~ ^[0-9]{1,3}$ ]] || die "--max-delinquent-stake must be a percentage: $MAX_DELINQUENT_STAKE"
@@ -1051,6 +1123,24 @@ if [[ -n "$JITO_REGION" ]]; then
   log_info "NTP server:       $JITO_NTP_SERVER"
 fi
 
+# The BAM node: the one given, else the region's, else Jito's own address that
+# routes to the nearest. BAM takes over ordering only; the Block Engine flags stay.
+if $ENABLE_BAM; then
+  if [[ -z "$BAM_URL" ]]; then
+    BAM_NET="mainnet"; [[ "$NETWORK" == "mainnet" ]] || BAM_NET="testnet"
+    if BAM_CODE=$(bam_region_code "$JITO_REGION"); then
+      BAM_URL="http://${BAM_CODE}.${BAM_NET}.bam.jito.wtf"
+    else
+      BAM_URL="http://${BAM_NET}.bam.jito.wtf"
+      log_warn "No Jito region to pick a BAM node from — using ${BAM_URL}, which routes to the nearest one"
+    fi
+  fi
+  log_info "BAM node:         $BAM_URL"
+  if $ENABLE_HEXIS; then
+    log_warn "--bam with --hexis: BAM orders the block, and whether the Hexis arb still works with it is not confirmed. Ask Hexis before relying on arb rewards."
+  fi
+fi
+
 # --- Prompt for commission if not provided (mainnet; testnet tips are worth nothing, so 0 unless given) ---
 if $USES_JITO && [[ "$NETWORK" == "mainnet" && -z "$COMMISSION_BPS" ]] && ! $DRY_RUN; then
   echo ""
@@ -1069,43 +1159,67 @@ root_script <<'SCRIPT'
 export DEBIAN_FRONTEND=noninteractive
 
 # Package upgrades must never restart a running validator. needrestart (default
-# on Ubuntu 24.04) restarts services whose libraries changed; exclude sol.service.
+# on Ubuntu 24.04) restarts services whose libraries changed; exclude the
+# validator's unit, and Firedancer's for a host that moves to it later. The same
+# file render_needrestart_exclude (lib/remote.sh) writes on existing hosts.
 mkdir -p /etc/needrestart/conf.d
-cat > /etc/needrestart/conf.d/90-arise-sol.conf <<'NREOF'
-# Managed by arise.sh — never auto-restart the validator after a package upgrade
-$nrconf{override_rc}{qr(^sol\.service$)} = 0;
+rm -f /etc/needrestart/conf.d/90-arise-sol.conf
+cat > /etc/needrestart/conf.d/90-validator.conf <<'NREOF'
+# Managed by validator_setup — never restart the validator after a package upgrade
+$nrconf{override_rc}{qr(^(sol|firedancer)\.service$)} = 0;
 NREOF
 
-apt-get update -y
-apt-get upgrade -y
-apt-get install -y \
-  curl \
-  wget \
-  git \
-  vim \
-  jq \
-  htop \
-  iotop \
-  sysstat \
-  fail2ban \
-  ufw \
-  logrotate \
-  nvme-cli \
-  mdadm \
-  ethtool \
-  pciutils \
-  lshw \
-  libssl-dev \
-  libudev-dev \
-  pkg-config \
-  zlib1g-dev \
-  llvm \
-  clang \
-  cmake \
-  make \
-  libprotobuf-dev \
-  protobuf-compiler \
-  libclang-dev
+# fail2ban starts the moment its package is installed and counts the failed
+# logins already in the journal: the probe for a sol user that does not exist
+# yet, and every attempt made before the key was on the server. That bans the
+# address this run comes from, in the middle of the install. Exempt it first.
+# sudo drops SSH_CONNECTION, so it is read from the process that holds it.
+OPERATOR_ADDR=""
+WALK_PID=$$
+while [ -n "$WALK_PID" ] && [ "$WALK_PID" -gt 1 ] && [ -z "$OPERATOR_ADDR" ]; do
+  OPERATOR_ADDR=$(tr '\0' '\n' < "/proc/${WALK_PID}/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=\([^ ]*\) .*/\1/p' | head -n 1)
+  WALK_PID=$(ps -o ppid= -p "$WALK_PID" 2>/dev/null | tr -d ' ')
+done
+if printf '%s' "$OPERATOR_ADDR" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]*:[0-9A-Fa-f:]+$'; then
+  mkdir -p /etc/fail2ban/jail.d
+  F2B_EXEMPT="/etc/fail2ban/jail.d/arise-operator.local"
+  F2B_WANT="# Managed by validator_setup — the address arise.sh was last run from
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 ${OPERATOR_ADDR}"
+  if [ "$(cat "$F2B_EXEMPT" 2>/dev/null)" != "$F2B_WANT" ]; then
+    printf '%s\n' "$F2B_WANT" > "$F2B_EXEMPT"
+    echo "fail2ban will not ban ${OPERATOR_ADDR}, where this run comes from"
+    if systemctl is-active --quiet fail2ban 2>/dev/null; then
+      fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban
+      fail2ban-client unban "$OPERATOR_ADDR" >/dev/null 2>&1 || true
+    fi
+  fi
+else
+  echo "Could not tell which address this run comes from — fail2ban may ban it after failed logins"
+fi
+
+# A run that lost its connection in the middle of an install leaves packages
+# unpacked but not configured, and apt then refuses everything until this is run.
+dpkg --configure -a
+
+# Only what is not there yet is installed, and the system is only upgraded on
+# the run that installs something: a second run of this script, or a run on a
+# host whose validator is up, does not go through apt again.
+BASE_PACKAGES="curl wget git vim jq htop iotop sysstat fail2ban ufw logrotate nvme-cli mdadm ethtool pciutils lshw libssl-dev libudev-dev pkg-config zlib1g-dev llvm clang cmake make libprotobuf-dev protobuf-compiler libclang-dev"
+MISSING=""
+for pkg in $BASE_PACKAGES; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "ok installed"; then
+    MISSING="$MISSING $pkg"
+  fi
+done
+if [ -z "$MISSING" ]; then
+  echo "Base packages are already installed — apt was not run"
+else
+  apt-get update -y
+  apt-get upgrade -y
+  # shellcheck disable=SC2086  # a list of package names
+  apt-get install -y $MISSING
+fi
 SCRIPT
 
 # ---------------------------------------------------------------------------
@@ -1256,7 +1370,9 @@ if [ "$DISABLE_AUTO_UPDATES" = true ]; then
     fi
   done
 else
-  DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades
+  if ! dpkg-query -W -f='${Status}' unattended-upgrades 2>/dev/null | grep -q "ok installed"; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades
+  fi
   systemctl enable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer
   echo "Automatic security updates enabled"
 fi
@@ -1302,13 +1418,19 @@ done
 # Drop Jito NTP config into conf.d (included by main chrony.conf via confdir)
 # This adds the Jito server as preferred without touching the existing config
 mkdir -p /etc/chrony/conf.d
-cat > /etc/chrony/conf.d/jito-ntp.conf <<EOF
-# Jito NTP server (same datacenter, sub-ms accuracy)
-server ${NTP_SERVER} iburst prefer
-EOF
+NTP_CONF=/etc/chrony/conf.d/jito-ntp.conf
+NTP_WANT="# Jito NTP server (same datacenter, sub-ms accuracy)
+server ${NTP_SERVER} iburst prefer"
 
-systemctl enable chrony
-systemctl restart chrony
+# chrony is only restarted when its server changed or it is not running: a
+# restart throws away the clock's sync, which a running validator feels.
+systemctl enable chrony >/dev/null 2>&1
+if [ "$(cat "$NTP_CONF" 2>/dev/null)" = "$NTP_WANT" ] && systemctl is-active --quiet chrony; then
+  echo "chrony already uses ${NTP_SERVER} — not restarted"
+else
+  printf '%s\n' "$NTP_WANT" > "$NTP_CONF"
+  systemctl restart chrony
+fi
 
 chronyc tracking || true
 echo "NTP configured with ${NTP_SERVER}"
@@ -1630,9 +1752,12 @@ if [ "$BUILD_FROM_SOURCE" != true ]; then
   return 0
 fi
 
-# Ensure LIBCLANG_PATH is in profile
+# LIBCLANG_PATH in the profile: wherever this release of Ubuntu puts libclang
+# (llvm-18 on 24.04, llvm-21 on 26.04), asked for at login and not written down.
+# A line an older run wrote for llvm-18 is replaced.
+sed -i '\|^export LIBCLANG_PATH=/usr/lib/llvm-[0-9]*/lib$|d' ~/.profile
 if ! grep -q "LIBCLANG_PATH" ~/.profile; then
-  echo 'export LIBCLANG_PATH=/usr/lib/llvm-18/lib' >> ~/.profile
+  echo 'export LIBCLANG_PATH="$(llvm-config --libdir 2>/dev/null || ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V | tail -1)"' >> ~/.profile
 fi
 
 # Install Rust if not present. The installer is a pinned rustup release, checked
@@ -1669,8 +1794,11 @@ fi
 set +u
 . "$HOME/.cargo/env"
 set -u
-rustup component add rustfmt
-rustup update
+# The toolchain a release builds with is named in its own rust-toolchain.toml
+# and fetched by cargo, so nothing is updated here on every run.
+if ! rustup component list --installed 2>/dev/null | grep -q '^rustfmt'; then
+  rustup component add rustfmt
+fi
 echo "Rust and rustfmt ready: $(rustc --version)"
 SCRIPT
 } | sol_script
@@ -1797,7 +1925,14 @@ if $NEED_BUILD; then
 set +u
 . "$HOME/.cargo/env"
 set -u
-export LIBCLANG_PATH=/usr/lib/llvm-18/lib
+# libclang is in the LLVM this release of Ubuntu ships: 18 on 24.04, 21 on 26.04
+LIBCLANG_PATH=$(llvm-config --libdir 2>/dev/null || ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V | tail -1)
+if ! ls "$LIBCLANG_PATH"/libclang*.so >/dev/null 2>&1; then
+  echo "ERROR: no libclang found (looked in '${LIBCLANG_PATH}') — is libclang-dev installed?" >&2
+  exit 1
+fi
+export LIBCLANG_PATH
+echo "libclang: $LIBCLANG_PATH"
 
 RELEASES="$HOME/.local/share/solana/install/releases"
 TARGET="$RELEASES/$CLIENT_VERSION"
@@ -1829,7 +1964,13 @@ git submodule update --init --recursive
 echo "Building commit $REV ($CLIENT_VERSION)"
 
 mkdir -p "$RELEASES"
-scripts/cargo-install-all.sh --validator-only "$TARGET"
+# --validator-only was replaced by two flags that mean the same; releases
+# before the change know only the old one
+if grep -q -- '--no-build-dev-bins' scripts/cargo-install-all.sh; then
+  scripts/cargo-install-all.sh --no-build-dev-bins --no-build-deprecated-bins "$TARGET"
+else
+  scripts/cargo-install-all.sh --validator-only "$TARGET"
+fi
 test -x "$TARGET/bin/agave-validator"
 printf '%s %s %s\n' "$CLIENT_VERSION" "$REV" "$CLIENT_REPO" > "$TARGET/.arise-build"
 
@@ -1920,18 +2061,6 @@ else
   ln -s unstaked_identity.json ~/identity.json
   echo "identity.json -> unstaked_identity.json"
 fi
-SCRIPT
-
-# ---------------------------------------------------------------------------
-# Step 7c: Create mostly_confirmed_threshold
-# ---------------------------------------------------------------------------
-log_info "Step 7c: Creating mostly_confirmed_threshold"
-
-sol_script <<'SCRIPT'
-cat > ~/mostly_confirmed_threshold <<'EOF'
-0.35 4 1 8
-EOF
-echo "mostly_confirmed_threshold created"
 SCRIPT
 
 # ---------------------------------------------------------------------------
@@ -2357,6 +2486,8 @@ if [[ "$NETWORK" == "mainnet" ]]; then
     --block-engine-url ${JITO_BLOCK_ENGINE:-<FILL_IN_BLOCK_ENGINE_URL>} \\
     --shred-receiver-address ${JITO_SHRED_RECEIVER:-<FILL_IN_SHRED_RECEIVER_ADDRESS>},${DOUBLEZERO_SHRED_RECEIVER} \\
 "
+    $ENABLE_BAM && VALIDATOR_SCRIPT+="    --bam-url ${BAM_URL} \\
+"
   fi
   VALIDATOR_SCRIPT+="    --only-known-rpc \\
     --log ${VALIDATOR_LOG} \\
@@ -2393,6 +2524,8 @@ else
     --commission-bps ${COMMISSION_BPS:-0} \\
     --block-engine-url ${JITO_BLOCK_ENGINE:-<FILL_IN_BLOCK_ENGINE_URL>} \\
     --shred-receiver-address ${JITO_SHRED_RECEIVER:-<FILL_IN_SHRED_RECEIVER_ADDRESS>} \\
+"
+    $ENABLE_BAM && VALIDATOR_SCRIPT+="    --bam-url ${BAM_URL} \\
 "
   fi
   VALIDATOR_SCRIPT+="    --only-known-rpc \\
@@ -2649,10 +2782,17 @@ install -d -m 0755 /run/sshd
 
 # sshd uses the FIRST value it sees for each option. The drop-in is named 00-
 # so it is read before cloud-init's 50-cloud-init.conf (which commonly sets
-# PasswordAuthentication yes) and before anything in sshd_config itself.
-if ! grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$MAIN"; then
+# PasswordAuthentication yes). For it to come before sshd_config's own
+# settings too, the Include has to be the first directive there: some
+# providers put "PasswordAuthentication yes" at the top of the file, above the
+# Include Ubuntu ships further down, and those lines would win.
+MAIN_BACKUP=""
+FIRST_DIRECTIVE=$(awk '!/^[[:space:]]*(#|$)/ { print; exit }' "$MAIN")
+if ! grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf[[:space:]]*$' <<< "$FIRST_DIRECTIVE"; then
+  MAIN_BACKUP=$(mktemp)
+  cp -p "$MAIN" "$MAIN_BACKUP"
   sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN"
-  echo "Added sshd_config.d Include to $MAIN"
+  echo "Put the sshd_config.d Include at the top of $MAIN — settings above it were overriding the drop-ins"
 fi
 
 BACKUP=""
@@ -2662,6 +2802,7 @@ if [ -f "$DROPIN" ]; then
 fi
 restore() {
   if [ -n "$BACKUP" ]; then mv "$BACKUP" "$DROPIN"; else rm -f "$DROPIN"; fi
+  if [ -n "$MAIN_BACKUP" ]; then cat "$MAIN_BACKUP" > "$MAIN"; rm -f "$MAIN_BACKUP"; fi
 }
 
 cat > "$DROPIN" <<EOF
@@ -2693,10 +2834,19 @@ for want in "pubkeyauthentication yes" "passwordauthentication no" "kbdinteracti
     exit 1
   fi
 done
-if [ -n "$BACKUP" ]; then rm -f "$BACKUP"; fi
-
-systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh
-echo "SSH hardened and verified: key-only auth, $WANT_ROOT"
+# sshd is only reloaded when the drop-in is new or was changed by this run
+SSH_CHANGED=true
+if [ -n "$BACKUP" ]; then
+  if cmp -s "$BACKUP" "$DROPIN" && [ -z "$MAIN_BACKUP" ]; then SSH_CHANGED=false; fi
+  rm -f "$BACKUP"
+fi
+if [ -n "$MAIN_BACKUP" ]; then rm -f "$MAIN_BACKUP"; fi
+if [ "$SSH_CHANGED" = true ]; then
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh
+  echo "SSH hardened and verified: key-only auth, $WANT_ROOT"
+else
+  echo "SSH hardening already in place and verified (key-only auth, $WANT_ROOT) — sshd not reloaded"
+fi
 SCRIPT
 } | root_script
 
@@ -2745,25 +2895,35 @@ SCRIPT
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-if [ "$PERCH_VERSION" = "latest" ]; then
-  BASE="https://github.com/$PERCH_REPO/releases/latest/download"
+# perch that is already installed is left alone: the installer is only run for
+# a host without it, or when --perch-version names a release it is not on.
+PERCH_HAVE=""
+if command -v perch >/dev/null 2>&1; then
+  PERCH_HAVE=$(perch --version 2>/dev/null | awk '{ print $2; exit }' || true)
+fi
+if [ -n "$PERCH_HAVE" ] && { [ "$PERCH_VERSION" = "latest" ] || [ "${PERCH_VERSION#v}" = "${PERCH_HAVE#v}" ]; }; then
+  echo "perch ${PERCH_HAVE} is already installed — the installer was not run (--perch-version <vX.Y.Z> changes the release)"
 else
-  BASE="https://github.com/$PERCH_REPO/releases/download/$PERCH_VERSION"
-fi
-curl --proto '=https' --tlsv1.2 -fsSL "$BASE/install.sh" -o "$WORK/install.sh"
-# The installer runs as root, so it is checked against the release's own
-# checksum list first. That catches a damaged or swapped file; it comes from the
-# same release, so it is not proof of who published it.
-curl --proto '=https' --tlsv1.2 -fsSL "$BASE/SHA256SUMS" -o "$WORK/SHA256SUMS"
-if ! (cd "$WORK" && grep -E '[[:space:]]\*?install\.sh$' SHA256SUMS | sha256sum -c - >/dev/null 2>&1); then
-  echo "ERROR: perch's install.sh does not match the checksum published with the release — not running it" >&2
-  exit 1
-fi
+  if [ "$PERCH_VERSION" = "latest" ]; then
+    BASE="https://github.com/$PERCH_REPO/releases/latest/download"
+  else
+    BASE="https://github.com/$PERCH_REPO/releases/download/$PERCH_VERSION"
+  fi
+  curl --proto '=https' --tlsv1.2 -fsSL "$BASE/install.sh" -o "$WORK/install.sh"
+  # The installer runs as root, so it is checked against the release's own
+  # checksum list first. That catches a damaged or swapped file; it comes from the
+  # same release, so it is not proof of who published it.
+  curl --proto '=https' --tlsv1.2 -fsSL "$BASE/SHA256SUMS" -o "$WORK/SHA256SUMS"
+  if ! (cd "$WORK" && grep -E '[[:space:]]\*?install\.sh$' SHA256SUMS | sha256sum -c - >/dev/null 2>&1); then
+    echo "ERROR: perch's install.sh does not match the checksum published with the release — not running it" >&2
+    exit 1
+  fi
 
-# The admin user is added to the perch group so it can run 'perch maint'.
-# sol is deliberately not: the validator account must not be able to silence
-# the thing that watches it.
-bash "$WORK/install.sh" --version "$PERCH_VERSION" --operator "$ADMIN_USER"
+  # The admin user is added to the perch group so it can run 'perch maint'.
+  # sol is deliberately not: the validator account must not be able to silence
+  # the thing that watches it.
+  bash "$WORK/install.sh" --version "$PERCH_VERSION" --operator "$ADMIN_USER"
+fi
 
 # Point the starter config at this validator. Only done while the installer's
 # placeholders are still there — an edited config is never touched. The edits
@@ -2876,6 +3036,41 @@ fi
 echo "Leftover check complete"
 SCRIPT
 } | root_script
+
+# ---------------------------------------------------------------------------
+# Step 16: The first snapshot, from a mirror
+#
+# Agave downloads its first full snapshot from one known validator, which can
+# take an hour or more. The pre-download reawaken.sh gives Firedancer does the
+# same job here: the newest full snapshot a mirror has is taken only when a
+# known validator serves that same snapshot, so the incremental the validator
+# then fetches from its peers fits it. Never on a host whose validator runs.
+# ---------------------------------------------------------------------------
+if [[ "$NETWORK" == "mainnet" && "$CLIENT" != "firedancer" ]] && $SNAPSHOT_PREFETCH; then
+  PREFETCH_MIRROR="${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR}"
+  log_info "Step 16: Fetching the first snapshot from ${PREFETCH_MIRROR//,/, then }"
+  PREFETCH_KNOWN=$(printf '"%s", ' "${KNOWN_VALIDATORS[@]}")
+  root_script <<SCRIPT
+if systemctl is-active --quiet sol 2>/dev/null; then
+  echo "The validator is running — no snapshot is fetched under it"
+  exit 0
+fi
+# The known validators, in the form the pre-download reads its trusted list in
+PF_KNOWN=\$(mktemp)
+trap 'rm -f "\$PF_KNOWN"' EXIT
+echo 'allow_list = [ ${PREFETCH_KNOWN}]' > "\$PF_KNOWN"
+# A first download has no restart waiting on it: give it longer than a unit start gets
+PF_DEADLINE=\${PF_DEADLINE:-2700}
+(
+# The pre-download is written for the plain shell firedancer.service runs it
+# in: it handles its own failures, and must not be ended by this script's.
+set +euo pipefail
+$(fd_render_snapshot_prefetch "$PREFETCH_MIRROR" "$SNAPSHOTS_PATH" "$SOL_USER" "\$PF_KNOWN" "/dev/null" "" none | sed 's/Firedancer downloads from its peers/the validator downloads its own when it starts/')
+) || true
+SCRIPT
+elif [[ "$NETWORK" == "mainnet" && "$CLIENT" != "firedancer" ]]; then
+  log_info "Step 16: Skipping the snapshot from a mirror (--no-snapshot-prefetch)"
+fi
 
 # ---------------------------------------------------------------------------
 # Record the flags of this run on the host, for the next one. system.sh reads
@@ -3035,14 +3230,78 @@ SCRIPT
     log_info "(exit waits for a window with no leader slot; systemd then starts the new setup)"
   fi
 else
-  log_info "Next steps:"
-  log_info "  1. Review the startup script:  ${SSH_CMD} $SOL_HOST 'cat ~/validator.sh'"
-  log_info "  2. Start the validator:        ${SSH_CMD} -t $ADMIN_HOST 'sudo systemctl start sol'"
-  log_info "  3. Check logs:                 ${SSH_CMD} $SOL_HOST 'tail -f ${VALIDATOR_LOG}'"
-  log_info "  4. Monitor catchup:            ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
-  log_info "  5. Check validator status:     ${SSH_CMD} $SOL_HOST 'agave-validator --ledger ${LEDGER_PATH} monitor'"
-  log_info ""
-  log_info "The validator service is enabled but NOT started automatically."
+  # Read as the validator user: neither needs root
+  REBOOT_PENDING=false
+  if ! $DRY_RUN && [[ "$(remote "test -f /var/run/reboot-required && echo yes || echo no" 2>/dev/null || true)" == "yes" ]]; then
+    REBOOT_PENDING=true
+  fi
+  if $START && $DRY_RUN; then
+    log_info "[DRY RUN] --start: would reboot the server if the package upgrades ask for one,"
+    log_info "[DRY RUN]   start sol.service, and wait for it to report active"
+  elif $START; then
+    if $REBOOT_PENDING; then
+      log_info "--start: the server needs a reboot after the package upgrades — rebooting it now"
+      log_info "sol.service is enabled, so the validator starts with the server"
+      BOOT_BEFORE=$(remote "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)
+      # Detached, so the connection closes before the server goes down
+      root_script <<'SCRIPT'
+nohup sh -c 'sleep 2; systemctl reboot' >/dev/null 2>&1 &
+SCRIPT
+      BACK=false
+      for _ in $(seq 1 60); do
+        sleep 10
+        BOOT_NOW=$(remote "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)
+        if [[ -n "$BOOT_NOW" && "$BOOT_NOW" != "$BOOT_BEFORE" ]]; then BACK=true; break; fi
+      done
+      if ! $BACK; then
+        log_error "The server did not come back within 10 minutes of the reboot. Once it is up:"
+        log_error "  ${SSH_CMD} $SOL_HOST 'systemctl is-active sol'"
+        exit 1
+      fi
+      log_info "The server is back up"
+    else
+      log_info "--start: starting sol.service"
+      root_script <<'SCRIPT'
+systemctl start sol
+SCRIPT
+    fi
+    # Up, and still up a little later: a validator that cannot start exits within seconds
+    STARTED=false
+    for _ in $(seq 1 15); do
+      sleep 2
+      if [[ "$(remote "systemctl is-active sol" 2>/dev/null || true)" == "active" ]]; then STARTED=true; break; fi
+    done
+    if $STARTED; then
+      sleep 20
+      [[ "$(remote "systemctl is-active sol" 2>/dev/null || true)" == "active" ]] || STARTED=false
+    fi
+    if ! $STARTED; then
+      log_error "sol.service is not running. Check it:"
+      log_error "  ${SSH_CMD} -t $ADMIN_HOST 'sudo systemctl status sol'"
+      log_error "  ${SSH_CMD} $SOL_HOST 'tail -50 ${VALIDATOR_LOG}'"
+      exit 1
+    fi
+    log_info "The validator is running. It loads the snapshot and then catches up, which takes a while."
+    log_info "  Check logs:                 ${SSH_CMD} $SOL_HOST 'tail -f ${VALIDATOR_LOG}'"
+    log_info "  Monitor catchup:            ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
+    log_info "  Check validator status:     ${SSH_CMD} $SOL_HOST 'agave-validator --ledger ${LEDGER_PATH} monitor'"
+  else
+    log_info "Next steps:"
+    log_info "  1. Review the startup script:  ${SSH_CMD} $SOL_HOST 'cat ~/validator.sh'"
+    if $REBOOT_PENDING; then
+      log_info "  2. Reboot the server — the package upgrades ask for it, and the validator"
+      log_info "     starts with it:             ${SSH_CMD} -t $ADMIN_HOST 'sudo reboot'"
+    else
+      log_info "  2. Start the validator:        ${SSH_CMD} -t $ADMIN_HOST 'sudo systemctl start sol'"
+    fi
+    log_info "  3. Check logs:                 ${SSH_CMD} $SOL_HOST 'tail -f ${VALIDATOR_LOG}'"
+    log_info "  4. Monitor catchup:            ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
+    log_info "  5. Check validator status:     ${SSH_CMD} $SOL_HOST 'agave-validator --ledger ${LEDGER_PATH} monitor'"
+    log_info ""
+    log_info "The validator service is enabled but NOT started automatically. Run this script"
+    log_info "again with --start to have it done for you. Start it through the service, not by"
+    log_info "running validator.sh: only the service has the capabilities the validator needs."
+  fi
   if $RESTART && $DRY_RUN; then
     log_info "[DRY RUN] --restart: if a validator is running, would wait for a restart window"
     log_info "[DRY RUN]   (min-idle-time ${MIN_IDLE_TIME}m, max-delinquent-stake ${MAX_DELINQUENT_STAKE}%) and restart it onto this setup"
@@ -3054,7 +3313,7 @@ if $PERCH_INSTALLED; then
   log_info ""
   log_info "perch (watchtower) is installed and pointed at this validator, but not started."
   log_info "As ${ADMIN_USER} on the server:"
-  log_info "  1. sudo nano /etc/perch/env          — Telegram / PagerDuty / heartbeat secrets"
+  log_info "  1. sudo vim /etc/perch/env           — Telegram / PagerDuty / heartbeat secrets"
   log_info "     (delete the section of any channel you do not use from /etc/perch/config.toml)"
   log_info "  2. sudo bash -c 'set -a; . /etc/perch/env; perch --check-config'"
   log_info "  3. sudo systemctl enable --now perch"

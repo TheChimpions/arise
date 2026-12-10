@@ -145,6 +145,7 @@ claims depend on.
 | `--fd-tag` / `--fd-binary` | Firedancer release to stage with `--client firedancer` |
 | `--fd-vanilla` | Vanilla Firedancer instead of the Hexis Concorde. Needs `--fd-binary`: see [docs/firedancer.md](docs/firedancer.md#vanilla-firedancer) |
 | `--concorde-tables` | Local copy of the Concorde config tables, instead of fetching them with `gh` (passed on to `reawaken.sh`) |
+| `--start` | On a new server: start the validator at the end of the run. If the package upgrades left the server needing a reboot, it is rebooted first and the service comes up with it. Without this the service is enabled and left stopped. Does nothing where a validator already runs, and not for Firedancer (`reawaken.sh cutover` starts it) |
 | `--restart` | On a host with a running validator: wait for a restart window and move it onto what was just installed. From or to Firedancer this hands over to `reawaken.sh`, which asks first |
 | `--min-idle-time` | Minutes without a leader slot that `--restart` waits for (default: `20`) |
 | `--max-delinquent-stake` | `--restart` does not go ahead while more than this percentage of stake is delinquent (default: `5`) |
@@ -166,6 +167,8 @@ claims depend on.
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--network`        | `testnet` or `mainnet` (default: `testnet`)                                                                                                                                     |
 | `--jito-region`    | Override auto-detection (e.g. `frankfurt`, `new-york`, `singapore`)                                                                                                             |
+| `--bam` | Connect to [Jito BAM](https://bam.dev/validators/) (`--client jito` only). Adds `--bam-url` to `validator.sh` with the BAM node of the Jito region (`frankfurt` → `http://fra.mainnet.bam.jito.wtf`); the Block Engine flags stay |
+| `--bam-url` | The same, with a BAM node you name |
 | `--metrics-config` | `SOLANA_METRICS_CONFIG` exported by `validator.sh`. Defaults to the cluster metrics endpoint the SFDP requires (`mainnet-beta` or `tds` by network). Pass `""` to publish none. |
 | `--ledger-disk`    | Explicit ledger disk (e.g. `/dev/nvme0n1`). Disables auto-detection.                                                                                                            |
 | `--accounts-disk`  | Explicit accounts disk. Disables auto-detection.                                                                                                                                |
@@ -209,7 +212,7 @@ Agave 4.3 renamed the validator's XDP flags (`--experimental-retransmit-xdp-cpu-
 8. **Identity keypairs** — copies your staked identity, generates an unstaked identity, symlinks `identity.json`
 9. **Validator script** — generates `validator.sh` with the region-specific Jito block engine and shred receiver (chosen from server geolocation) plus the DoubleZero shred receiver. RPC is bound to localhost and kept out of gossip
 10. **systemd** — creates `sol.service` and `sol-fix-mounts.service` (enabled but not started)
-11. **Log rotation, firewall, SSH hardening, fail2ban**
+11. **Log rotation, firewall, SSH hardening, fail2ban** — fail2ban is told not to ban the address the run comes from (`/etc/fail2ban/jail.d/arise-operator.local`), because the failed logins of a first run otherwise get it banned mid-install
 12. **perch watchtower** — installs [perch](https://github.com/TheChimpions/perch-watchtower) and points it at this validator (on by default, `--no-perch` to skip; installed but not started)
 13. **Hexis arb client** (off by default, `--hexis` to enable, mainnet only) — installs the Hexis `agave-validator` build into `/home/sol/hexis`, writes `arb-config.toml`, creates the revert-dump spool, opens the Control port to the Hexis fleet only, and drops an `arb-enable.sh` helper
 14. **XDP** (on by default, `--no-xdp` to disable) — accelerated retransmit per the [Anza XDP setup guide](https://www.anza.xyz/blog/agave-xdp-setup-guide): detects the NIC/driver/kernel, tunes ring sizes to powers of 2 (persisted across reboots), grants the validator the required capabilities, and adds the experimental retransmit/PoH flags
@@ -232,7 +235,7 @@ Agave 4.3 renamed the validator's XDP flags (`--experimental-retransmit-xdp-cpu-
 - **The firewall opens only SSH and the validator's port range** (8000–8026, the minimum width Agave 4 accepts), plus the Hexis Control port to one address with `--hexis`. RPC is bound to `127.0.0.1`, kept out of gossip with `--private-rpc`, and not opened. Rules that were already in `ufw` are left as they are, apart from the old 8000–10000 one.
 - **No secret is a file or an argument on the way to the server.** Scripts and the sudo password go over SSH stdin, no password appears in a process list on the server, and keypairs are created mode 600 from the first byte. This is `lib/remote.sh`, shared by `arise.sh`, `ascend.sh` and `reawaken.sh`. On your own machine, a Hexis credential given as a flag is in your shell history and process list (use `hexis.env`), and `--dry-run` prints the files it would write, credentials included.
 - **Nothing GitHub-related goes on the server.** Public clients are cloned over HTTPS. Private releases (Hexis, Firedancer) are downloaded on your machine with `gh` and streamed up after their SHA-256 matches the release's checksum file. A release with no checksum for the file is refused.
-- **Security updates stay on.** `unattended-upgrades` is enabled and `sol.service` is excluded from automatic restarts. CPU mitigations stay on. Both can be traded for performance with `--disable-auto-updates` and `--disable-cpu-mitigations`.
+- **Security updates stay on.** `unattended-upgrades` is enabled and the validator's unit (`sol.service` or `firedancer.service`) is excluded from the restarts `needrestart` does after an upgrade. CPU mitigations stay on. Both can be traded for performance with `--disable-auto-updates` and `--disable-cpu-mitigations`.
 - **Nothing from the network is piped into a shell.** The Rust installer is a pinned release checked against a recorded SHA-256, and perch's installer is checked against its release checksums before it runs. [SECURITY.md](SECURITY.md) lists everything that is downloaded and how each is checked, including the one item that is not.
 - **`arise.sh` stops at the first step that fails.** Every script it runs on the server runs under `set -euo pipefail`. A few best-effort steps (NIC ring tuning, `node_exporter`, telling perch about a restart) warn instead. `ascend.sh` and `reawaken.sh` set error handling step by step, and stop on a failure in anything that changes what the validator runs.
 
@@ -269,8 +272,8 @@ solana catchup --our-localhost
 perch pages you when the validator stops voting. The script installs it with perch's own installer (which checks the download against the published checksum), fills in this validator's identity, vote account and cluster in `/etc/perch/config.toml`, and adds the admin user to the `perch` group. It is **not started**, because it needs alert secrets only you have. As the admin user:
 
 ```bash
-sudo nano /etc/perch/env                                        # Telegram / PagerDuty / heartbeat secrets
-sudo nano /etc/perch/config.toml                                # delete the section of any channel you do not use
+sudo vim /etc/perch/env                                         # Telegram / PagerDuty / heartbeat secrets
+sudo vim /etc/perch/config.toml                                 # delete the section of any channel you do not use
 sudo bash -c 'set -a; . /etc/perch/env; perch --check-config'
 sudo systemctl enable --now perch
 
@@ -313,9 +316,21 @@ ls -la ~/identity.json
 # identity.json -> unstaked_identity.json
 ```
 
-To go live with your staked identity, follow the Jito hot-swap procedure. Do not just `ln -sf` the staked identity without understanding tower file handling.
+To go live, move the staked identity from the host that holds it to this one with `exchange.sh`, run from your machine:
 
-With Firedancer on either host the commands differ: see [docs/firedancer.md](docs/firedancer.md#swapping-the-staked-identity).
+```bash
+./system.sh exchange --from <host that is voting> --to <this host> --dry-run   # reads both, changes nothing
+./system.sh exchange --from <host that is voting> --to <this host>
+```
+
+It waits for a window with no leader slot, drops the old host to its unstaked identity, passes the vote history file to the new host through your machine, and gives the new host the staked identity. `identity.json` is repointed on both, so a restart of either keeps what it was given. Neither host logs in to the other, so no key of one is placed on the other. If the new host does not take the identity, the old one is given it back.
+
+- Either host may run Agave (Jito and Hexis included) or Firedancer, as long as one of the two runs Agave, so a move can be undone by swapping `--from` and `--to`. Between two Firedancer hosts, use `firedancer failover promote` on the standby, or the steps in [docs/firedancer.md](docs/firedancer.md#swapping-the-staked-identity).
+- It logs in as the validator user only, and needs no sudo on either host.
+- The new host must be running, caught up, and have the same `~/staked_identity.json`. The script refuses otherwise, and also when the two hosts share an unstaked identity.
+- `--no-vote-history` passes no file. It waits until everything the old host can have voted on is finalized, then gives the identity over. Use it when the new host cannot read the file the old one writes.
+
+Do not just `ln -sf` the staked identity by hand without understanding vote history handling.
 
 ---
 
@@ -400,7 +415,7 @@ and uses the first that gets in and holds sudo. It says which one it found, and 
 command it prints or runs carries `--admin-user <name>`. An `--admin-user` you pass is
 used as given.
 
-**The flags the host was set up with.** Jito and plain Agave are built on the host by `arise.sh`, which rewrites `validator.sh` from its flags every time it runs. It ends each run by writing those flags to `/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back to run the `jito`, `agave` and (on a Jito or plain Agave host) `upgrade` goals with the same settings and only the client changed. Never written: the Hexis credentials, `--metrics-config`, paths to files on your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`, `--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to one run (`--restart`, `--dry-run`, `--confirm-format`, the restart window). Add any of those you used after `--`. A release picked from the list and a commission typed at the prompt are recorded as if they had been flags. The validator user owns the file, so `system.sh` takes only lines that are a plain flag and value.
+**The flags the host was set up with.** Jito and plain Agave are built on the host by `arise.sh`, which rewrites `validator.sh` from its flags every time it runs. It ends each run by writing those flags to `/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back to run the `jito`, `agave` and (on a Jito or plain Agave host) `upgrade` goals with the same settings and only the client changed. Never written: the Hexis credentials, `--metrics-config`, paths to files on your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`, `--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to one run (`--restart`, `--start`, `--dry-run`, `--confirm-format`, the restart window). Add any of those you used after `--`. A release picked from the list and a commission typed at the prompt are recorded as if they had been flags. The validator user owns the file, so `system.sh` takes only lines that are a plain flag and value.
 
 A host set up before this has no such file. There `system.sh` reads the settings back from the `validator.sh` on the host instead: vote account, cluster, Jito commission, the XDP flags and the metrics endpoint, with `--no-auto-disks` and `--no-perch` so the disks and perch are left as they are. That is a reconstruction, so it is treated with more care:
 
@@ -543,7 +558,7 @@ Hexis and Firedancer problems are in the troubleshooting sections of [docs/hexis
 
 - Vote account creation (do this yourself with `solana create-vote-account`)
 - Stake delegation
-- Identity hot-swap (documented under [Swapping to staked identity](#swapping-to-staked-identity), not automated)
+- Identity hot-swap between two Firedancer hosts (`exchange.sh` needs Agave on one side)
 - Prometheus / Grafana, and perch's alert secrets (perch itself and the node_exporter it reads are installed by `arise.sh`)
 - Snapshot serving — jag-snap is no longer set up; `reawaken.sh` still retires it on hosts that have it
 - DoubleZero: `reawaken.sh` carries the shred receiver over and sets the queue mode a GRE tunnel needs, but installing and connecting DoubleZero is yours

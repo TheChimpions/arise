@@ -25,6 +25,36 @@ SUDO_PASS="${SUDO_PASS:-}"
 # ask_sudo_pass, which looks at the host rather than assuming.
 SUDO_MODE=""
 
+# Tells needrestart to leave the validator alone after a package upgrade.
+NEEDRESTART_FILE="/etc/needrestart/conf.d/90-validator.conf"
+
+# render_needrestart_exclude [agave service name]
+# Root shell lines that keep package upgrades from restarting the validator,
+# whichever client the host runs. needrestart (default on Ubuntu 24.04)
+# restarts every service whose libraries an upgrade replaced: an automatic
+# libc6 update restarts the validator in the middle of the night, leader slots
+# or not. One rule names both units, since a host that moved to Firedancer
+# still has the Agave one to go back to. The new libraries are picked up at
+# the next restart someone chooses.
+render_needrestart_exclude() {
+  local units="sol|firedancer"
+  case "${1:-sol}" in sol|firedancer) ;; *) units="${units}|$1" ;; esac
+  cat <<EOF
+mkdir -p "\$(dirname ${NEEDRESTART_FILE})"
+cat > ${NEEDRESTART_FILE} <<'NREOF'
+# Managed by validator_setup — never restart the validator after a package upgrade
+\$nrconf{override_rc}{qr(^(${units})\.service\$)} = 0;
+NREOF
+echo "package upgrades do not restart the validator (${NEEDRESTART_FILE})"
+EOF
+}
+
+# needrestart_missing_cmd — prints "missing" on a host that has needrestart and
+# no rule of ours. Needs no root: the files are world-readable.
+needrestart_missing_cmd() {
+  echo "if [ -f /etc/needrestart/needrestart.conf ] && [ ! -f ${NEEDRESTART_FILE} ]; then echo missing; fi"
+}
+
 # remote_init — build the SSH options and destinations from the caller's settings.
 # Password and keyboard-interactive auth are refused client-side, so a failed
 # key login can never fall back to typing a password into the wrong host.

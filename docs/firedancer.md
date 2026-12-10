@@ -130,7 +130,8 @@ so on a Hexis or Jito host there is normally nothing to pass but the release.
 ./reawaken.sh status   --host <ip> --ssh-key ~/.ssh/<key>
 
 # A Firedancer host set up by an older copy of these scripts: rewrite its unit so
-# every start fetches the snapshot from the mirror when needed. Restarts nothing.
+# every start fetches the snapshot from the mirror when needed, and keep package
+# upgrades from restarting Firedancer. Restarts nothing.
 ./reawaken.sh unit --host <ip> --ssh-key ~/.ssh/<key>
 
 # Later, on a host already running Firedancer: a newer release, or the one before
@@ -283,7 +284,9 @@ Firedancer fills it in.
 `arise.sh` starts a validator on an unstaked identity (`identity.json` is a symlink to
 `unstaked_identity.json`); see [Swapping to staked identity](../README.md#swapping-to-staked-identity)
 in the README. With Firedancer on either side the steps are the same three (step down,
-carry the vote history, step up) but the commands differ. Nothing here automates them.
+carry the vote history, step up) but the commands differ. `exchange.sh` runs them when one
+of the two hosts runs Agave; between two Firedancer hosts they are done by hand, as below, or
+with `firedancer failover promote`.
 
 ```bash
 # Host giving up the staked identity
@@ -324,5 +327,7 @@ sudo ~/firedancer/firedancer wait --config ~/firedancer/config.toml --min-idle-s
 **A `firedancer` command says `[arb.signer_key_path] is empty`** — it was run without `--config /home/sol/firedancer/config.toml`.
 
 **`firedancer wait` says "insufficient permissions"** — it needs `sudo`.
+
+**Firedancer restarted on its own, around the time of the nightly package updates** — `needrestart` restarts every service whose libraries an upgrade replaced, and an automatic libc6 update is enough. `ps` shows it while it happens as `systemctl restart ... firedancer.service ...` under `unattended-upgrade`, and `/var/log/apt/history.log` has the upgrade at the same minute. `cutover`, `upgrade` and `unit` write `/etc/needrestart/conf.d/90-validator.conf`, which takes `firedancer.service` and `sol.service` out of that; on a host set up before they did, `./reawaken.sh unit` adds it and restarts nothing. Security updates still install, and Firedancer picks the new libraries up at its next restart.
 
 **Firedancer downloads the full snapshot at start anyway** — the pre-start step did not put a current one on disk. `journalctl -u firedancer | grep 'snapshot pre-download'` says why: the mirror did not answer, no trusted validator served the same snapshot, or the download ran past its deadline. The download from the peers takes about an hour; nothing is wrong. A host staged by an older copy of these scripts has no pre-start step at all: `./reawaken.sh unit` adds it.

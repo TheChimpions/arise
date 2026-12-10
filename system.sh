@@ -15,9 +15,11 @@
 #   arise.sh    a server with no validator yet; Jito and plain Agave builds
 #   ascend.sh   install or upgrade the Hexis Agave client
 #   reawaken.sh   move to Firedancer, upgrade it, change which Firedancer, or go back
+#   exchange.sh   move the staked identity from one running host to another
 #
 #   system.sh --host <ip> --ssh-key <key>             what is there, what you can do
 #   system.sh <goal> --host <ip> --ssh-key <key>      run the step that gets you there
+#   system.sh exchange --from <host> --to <host>      move the staked identity between two hosts
 #
 # Without a goal nothing is run and nothing on the host is changed. With one,
 # the command is shown and handed to the script that owns it, which asks before
@@ -57,10 +59,16 @@ usage() {
   cat <<EOF
 Usage: $0 [goal] --host <ip-or-hostname> --ssh-key <path> [OPTIONS] [-- <args for the script>]
        $0 [goal] --host <alias in your SSH config>        (address and key come from the config)
+       $0 exchange --from <host> --to <host> [OPTIONS]    (two hosts; see below)
 
 Without a goal: report what runs on the host and what can be done from there. At a
 terminal it then asks which of those to do, and runs it. This is the only script you need
-to run for a host that has a validator: it hands each step to the script that owns it.
+to run: it hands each step to the script that owns it.
+
+A new server, with no validator yet, is set up by the goal for its client (jito, agave or
+firedancer), with your keys and choices after '--'; they go to arise.sh:
+  ./system.sh jito --host <ip> --ssh-key <path> -- --identity <staked_identity.json> \\
+      --vote-account <pubkey> --network mainnet --jito-region frankfurt --bam
 
 Goals — each names the client the host should end up running:
   upgrade      A newer release of the client the host runs today
@@ -69,6 +77,12 @@ Goals — each names the client the host should end up running:
   hexis        Onto the Hexis Agave client
   firedancer   Onto Firedancer with the Hexis Concorde
   vanilla      Onto vanilla Firedancer, from a binary you built for the host
+
+Between two hosts:
+  exchange     Move the staked identity from the host that is voting (--from) to a
+               standby that is running and caught up (--to). Neither restarts, and
+               neither host needs a key for the other. Everything after 'exchange'
+               goes to exchange.sh: '$0 exchange --help' lists its options
 
 From an Agave-family client to either Firedancer is two steps: the goal stages it,
 and once it is staged the same goal cuts over. Between the two Firedancers, and
@@ -96,6 +110,14 @@ Everything after '--' goes to the script that is run, e.g. '-- --dry-run' or '--
 EOF
   exit "${1:-1}"
 }
+
+# Two hosts, not one: exchange.sh reads both itself
+if [[ "${1:-}" == "exchange" ]]; then
+  shift
+  EXCHANGE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/exchange.sh"
+  [[ -x "$EXCHANGE" ]] || { log_error "Missing $EXCHANGE — run this from a checkout"; exit 1; }
+  exec "$EXCHANGE" "$@"
+fi
 
 case "${1:-}" in
   upgrade|hexis|firedancer|vanilla|jito|agave) GOAL="$1"; shift ;;
@@ -733,20 +755,72 @@ show_cmd() {
 # ---------------------------------------------------------------------------
 # Hosts with no validator: only arise.sh applies, and it needs your keys
 # ---------------------------------------------------------------------------
+# A setup that stopped part-way: arise.sh records its flags as its last step, so
+# a host with a validator.sh, no record, and no validator running is one it did
+# not finish. Given the keys again, the same command carries on with it.
+UNFINISHED=false
+if [[ "$STATE" != "unreachable" && "$STATE" != "fresh" && -z "${ARISE_FLAGS:-}" ]] && pass_has --identity && pass_has --vote-account; then
+  case "$GOAL" in
+    jito|agave|firedancer)
+      if [[ "$(fact agave_active)" != "active" && "$(fact fd_active)" != "active" ]]; then
+        STATE="fresh"
+        UNFINISHED=true
+      fi
+      ;;
+  esac
+fi
+
 if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
-  if [[ "$STATE" == "unreachable" ]]; then
+  if $UNFINISHED; then
+    log_info "${SOL_HOST} has a ${VALIDATOR_SH}, but arise.sh never finished there: it recorded no flags, and no validator is running."
+    log_info "Carrying on with the setup."
+  elif [[ "$STATE" == "unreachable" ]]; then
     log_warn "Cannot SSH to ${SOL_HOST} with ${SSH_KEY}."
     log_ssh_failure log_warn "$SOL_HOST"
     log_warn "If this is a new server, the ${SOL_USER} user does not exist yet:"
   else
     log_info "${SOL_HOST} is reachable but has no ${VALIDATOR_SH}: no validator is set up."
   fi
+  # A new server is set up by arise.sh, and from here like everything else: the
+  # goal names the client, and what only you can give, your keys and choices,
+  # comes after '--'.
+  case "$GOAL" in
+    jito|agave|firedancer)
+      if pass_has --identity && pass_has --vote-account; then
+        CMD="./arise.sh ${ARISE_HOST_ARGS} --client ${GOAL}"
+        if [[ -n "$TAG" ]]; then
+          if [[ "$GOAL" == "firedancer" ]]; then CMD+=" --fd-tag $(printf '%q' "$TAG")"
+          else CMD+=" --client-version $(printf '%q' "$TAG")"; fi
+        fi
+        CMD+="$(printf ' %q' "${PASS[@]}")"
+        if $PRINT_ONLY; then
+          log_info "Would run: ${CMD}"
+          exit 0
+        fi
+        log_info "Running: ${CMD}"
+        echo ""
+        cd "$ROOT"
+        rc=0
+        eval "${CMD}" || rc=$?
+        echo ""
+        if [[ $rc -ne 0 ]]; then
+          log_error "'${GOAL}' did not finish (exit ${rc})."
+          log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+        fi
+        exit "$rc"
+      fi
+      log_error "Setting up a new server needs your staked identity and vote account after '--':"
+      ;;
+  esac
+  NEW_GOAL="jito"
+  [[ "$GOAL" == "agave" || "$GOAL" == "firedancer" ]] && NEW_GOAL="$GOAL"
   echo ""
-  echo "  ./arise.sh --host ${SSH_HOST} --ssh-key ${SSH_KEY} \\"
+  echo "  ./system.sh ${NEW_GOAL} ${SYSTEM_ARGS} -- \\"
   echo "      --identity <staked_identity.json> --vote-account <pubkey> \\"
   echo "      --commission-bps <bps> --network mainnet"
   echo ""
-  echo "  It needs your keys and choices, so it is not run from here: ./arise.sh --help"
+  echo "  The goal is the client: jito, agave or firedancer. Everything after '--' goes to"
+  echo "  arise.sh, which sets the server up (./arise.sh --help), e.g. --jito-region frankfurt --bam"
   [[ -n "$GOAL" ]] && exit 1
   exit 0
 fi
