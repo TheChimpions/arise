@@ -176,7 +176,7 @@ once Hexis `dumpd` acks them over Control.
 ## Upgrading and migrating (`ascend.sh`)
 
 `arise.sh` builds a host from scratch. For a host that already exists, use `ascend.sh`
-(or let [`system.sh`](../README.md#servers-that-already-run-a-validator) pick the command):
+(or let [`system.sh`](system.md) pick the command):
 
 ```bash
 ./ascend.sh upgrade --host <ip> --ssh-key ~/.ssh/<key> --hexis-tag <new-tag>

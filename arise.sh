@@ -47,7 +47,7 @@ set -euo pipefail
 
 # Shared libraries: Hexis defaults, logging and rendering; remote execution
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib"
-for lib in hexis.sh remote.sh; do
+for lib in hexis.sh firedancer.sh remote.sh; do
   if [[ ! -f "$LIB_DIR/$lib" ]]; then
     echo "Missing $LIB_DIR/$lib — run this from a checkout, not as a lone copied file" >&2
     exit 1
@@ -55,6 +55,10 @@ for lib in hexis.sh remote.sh; do
 done
 # shellcheck source=lib/hexis.sh
 source "$LIB_DIR/hexis.sh"
+# shellcheck source=lib/yuca.sh
+source "$LIB_DIR/yuca.sh"
+# shellcheck source=lib/firedancer.sh
+source "$LIB_DIR/firedancer.sh"   # the snapshot pre-download, shared with reawaken.sh
 # shellcheck source=lib/remote.sh
 source "$LIB_DIR/remote.sh"
 
@@ -77,6 +81,14 @@ VOTE_ACCOUNT=""
 COMMISSION_BPS=""
 SOL_USER="sol"
 JITO_REGION=""
+# --bam: connect to a Jito BAM node. BAM_URL is the node; empty means the one
+# for the Jito region.
+ENABLE_BAM=false
+# The first snapshot comes from a mirror, checked against the known validators,
+# when the host has none: minutes, where the download from a peer takes far longer.
+SNAPSHOT_PREFETCH=true
+SNAPSHOT_MIRROR=""
+BAM_URL=""
 
 # Which validator client to install.
 #   jito       — Jito-Solana, built from the public repo (default)
@@ -102,6 +114,7 @@ FD_CONCORDE_TABLES=""        # local copy of the Concorde config tables (instead
 # client switch. --restart finishes it: wait for a restart window, then move
 # the running validator onto what was just installed.
 RESTART=false
+START=false           # --start: bring a new validator up at the end of the run
 MIN_IDLE_TIME="20"
 MAX_DELINQUENT_STAKE="5"
 WINDOW_ARGS=()               # the two above, only when given — passed on to reawaken.sh
@@ -116,6 +129,22 @@ XDP_CPU_CORES="1"        # value for --experimental-retransmit-xdp-cpu-cores
 POH_PINNED_CORE="10"     # value for --experimental-poh-pinned-cpu-core (separate physical core)
 XDP_INTERFACE=""         # override auto-detected NIC (use bond member for bonded setups)
 XDP_ZERO_COPY="auto"     # auto|on|off — auto disables for bnxt_en/ice drivers
+
+# How long --start and --restart wait: between checks on the service, before
+# the second look that confirms it stayed up, and between checks on a reboot.
+START_POLL_SECONDS="${START_POLL_SECONDS:-2}"
+START_SETTLE_SECONDS="${START_SETTLE_SECONDS:-20}"
+REBOOT_POLL_SECONDS="${REBOOT_POLL_SECONDS:-10}"
+
+# Yuca leader client — off unless --yuca is passed. With --client jito it is
+# AgaveYuca, with --client firedancer FireYuca. Definitions live in lib/yuca.sh.
+ENABLE_YUCA=false
+YUCA_DIR="/home/${SOL_USER}/${YUCA_DIR_NAME}"
+YUCA_TAG=""                  # AgaveYuca release tag — downloaded locally, then uploaded
+YUCA_BINARY=""               # pre-downloaded AgaveYuca agave-validator (instead of --yuca-tag)
+YUCA_BUILDERS="${YUCA_BUILDERS:-}"   # --yuca-builders, or the environment
+YUCA_BUILDERS_FLAG=false
+YUCA_BUNDLE_STREAMS=""
 
 # Hexis arb client — off unless --hexis is passed. Mainnet only.
 # Config defaults live in lib/hexis.sh.
@@ -180,6 +209,24 @@ TESTNET_REGIONS=(
   "new-york|https://ny.testnet.block-engine.jito.wtf|64.130.35.224:1002|ntp.dallas.jito.wtf"
 )
 
+# The BAM node of a Jito region, as published 2026-12-09 at
+# https://bam.dev/validators/ — http://<code>.<network>.bam.jito.wtf. BAM has
+# more cities than the Block Engine; these are the ones a region here maps to.
+bam_region_code() {
+  case "$1" in
+    amsterdam)      echo "ams" ;;
+    dallas)         echo "dfw" ;;
+    dublin)         echo "dub" ;;
+    frankfurt)      echo "fra" ;;
+    london)         echo "lon" ;;
+    new-york)       echo "ewr" ;;
+    salt-lake-city) echo "slc" ;;
+    singapore)      echo "sin" ;;
+    tokyo)          echo "tyo" ;;
+    *) return 1 ;;
+  esac
+}
+
 die() { log_error "$*"; exit 1; }
 
 
@@ -240,6 +287,15 @@ Validator client:
                                 binary, so the source build is skipped and the
                                 prebuilt Solana CLI is installed instead
 
+Starting a new validator:
+  The service is enabled and left stopped, for you to look validator.sh over.
+  --start                       Start it at the end of the run. A server that
+                                needs a reboot after the package upgrades is
+                                rebooted first, and the service comes up with
+                                it. Does nothing where a validator already runs
+                                (that is --restart). Not for Firedancer, which
+                                reawaken.sh cutover starts
+
 Changing client or version on a host that already runs a validator:
   Run this script again with the same flags and the new --client (and
   --client-version, --hexis, --fd-tag ...). The new client is installed next to
@@ -264,6 +320,12 @@ Optional:
                                 Mainnet: amsterdam, dublin, frankfurt, london,
                                          new-york, salt-lake-city, singapore, tokyo
                                 Testnet: dallas, new-york
+  --bam                         Connect to Jito BAM (--client jito only): adds
+                                --bam-url to validator.sh, with the BAM node of the
+                                Jito region, or Jito's nearest-node address when
+                                there is no region. The Block Engine flags stay.
+  --bam-url <url>               The same, with this BAM node instead
+                                (e.g. http://fra.mainnet.bam.jito.wtf)
   --ledger-disk <device>        Block device for ledger (e.g., /dev/nvme0n1)
                                 Disables auto-disk detection when specified
   --accounts-disk <device>      Block device for accounts (e.g., /dev/nvme1n1)
@@ -273,6 +335,14 @@ Optional:
   --swap-size <size>            Swap file size (default: 128G)
   --dry-run                     Print what would run. Makes no connection to the server.
   -h, --help                    Show this help
+
+First snapshot (mainnet, Jito and plain Agave; Firedancer gets its own from reawaken.sh):
+  A validator that is not running and holds no current full snapshot gets the
+  newest one from a mirror before it is first started, when one of its known
+  validators serves the same snapshot. The file is checked against the SHA-256
+  the mirror publishes. Any failure leaves it to the validator's own download.
+  --snapshot-mirror <url,...>   Mirrors, in order (default: ${FD_SNAPSHOT_MIRROR})
+  --no-snapshot-prefetch        Leave the first snapshot to the validator
 
 Monitoring (perch watchtower, installed by default):
   --no-perch                    Do not install perch
@@ -292,6 +362,26 @@ XDP (accelerated retransmit, per Anza XDP setup guide):
                                 default route; bond members are resolved automatically)
   --xdp-zero-copy <auto|on|off> Zero-copy mode (default: auto). Auto disables it for
                                 the bnxt_en and ice drivers, which don't support it.
+
+Yuca leader client (https://github.com/yuca-gg/agaveyuca, .../fireyuca):
+  Off by default. In your leader slots a Yuca builder builds the block and the
+  validator executes and shreds it; with no builder active it builds its own.
+  With --client jito this is AgaveYuca: its agave-validator goes into
+  /home/sol/yuca, ahead of everything on PATH, and validator.sh gets the
+  client's flags. With --client firedancer it is FireYuca, staged by
+  reawaken.sh. Both releases are public and checked against their checksum
+  file. Does not go with --bam or --hexis.
+  --yuca                        Enable it. Without a tag the newest release is used
+  --yuca-tag <tag>              AgaveYuca release, e.g. 'v4.5.0-jito+agaveyuca.1'
+                                (FireYuca is named with --fd-tag)
+  --yuca-binary <path>          Pre-downloaded AgaveYuca agave-validator instead
+  --yuca-builders <list>        The builders the Yuca team gave you, primary first:
+                                <host:port>[,<host:port>]. Also read from
+                                \$YUCA_BUILDERS. The team gives them once it has
+                                listed the validator's identity, this host's
+                                unstaked identity and its public IPv4
+  --yuca-bundle-streams <1-4>   Streams each builder session opens for forwarded
+                                Block Engine bundles (default: the build's own)
 
 Hexis arb client (https://github.com/hexishq/hexis-validator-docs):
   Off by default. Mainnet only, with --client jito. Installs the Hexis
@@ -368,6 +458,8 @@ while [[ $# -gt 0 ]]; do
     --vote-account)   need_arg "$@"; VOTE_ACCOUNT="$2";   shift 2 ;;
     --commission-bps) need_arg "$@"; COMMISSION_BPS="$2"; shift 2 ;;
     --jito-region)    need_arg "$@"; JITO_REGION="$2";    shift 2 ;;
+    --bam)            ENABLE_BAM=true;                    shift ;;
+    --bam-url)        need_arg "$@"; ENABLE_BAM=true; BAM_URL="$2"; shift 2 ;;
     --client)         need_arg "$@"; CLIENT="$2";         shift 2 ;;
     --fd-tag)         need_arg "$@"; FD_TAG="$2";         shift 2 ;;
     --fd-binary)      need_arg "$@"; FD_BINARY="$2";      shift 2 ;;
@@ -377,6 +469,7 @@ while [[ $# -gt 0 ]]; do
     --client-repo|--jito-repo)       need_arg "$@"; CLIENT_REPO="$2";    shift 2 ;;
     --build-client|--build-jito)     BUILD_FORCED=true; shift ;;
     --restart)        RESTART=true;                 shift ;;
+    --start)          START=true;                   shift ;;
     --min-idle-time)  need_arg "$@"; MIN_IDLE_TIME="$2"; WINDOW_ARGS+=(--min-idle-time "$2"); shift 2 ;;
     --max-delinquent-stake) need_arg "$@"; MAX_DELINQUENT_STAKE="$2"; WINDOW_ARGS+=(--max-delinquent-stake "$2"); shift 2 ;;
     --github-ssh-key) need_arg "$@"; log_warn "--github-ssh-key is no longer used and was ignored: clients are built from public repos over HTTPS"; shift 2 ;;
@@ -387,6 +480,11 @@ while [[ $# -gt 0 ]]; do
     --poh-pinned-core) need_arg "$@"; POH_PINNED_CORE="$2"; shift 2 ;;
     --xdp-interface)  need_arg "$@"; XDP_INTERFACE="$2";   shift 2 ;;
     --xdp-zero-copy)  need_arg "$@"; XDP_ZERO_COPY="$2";   shift 2 ;;
+    --yuca)           ENABLE_YUCA=true;             shift ;;
+    --yuca-tag)       need_arg "$@"; ENABLE_YUCA=true; YUCA_TAG="$2";    shift 2 ;;
+    --yuca-binary)    need_arg "$@"; ENABLE_YUCA=true; YUCA_BINARY="$2"; shift 2 ;;
+    --yuca-builders)  need_arg "$@"; YUCA_BUILDERS="$2"; YUCA_BUILDERS_FLAG=true; shift 2 ;;
+    --yuca-bundle-streams) need_arg "$@"; YUCA_BUNDLE_STREAMS="$2"; shift 2 ;;
     --hexis)          ENABLE_HEXIS=true;            shift ;;
     --hexis-tag)      need_arg "$@"; HEXIS_TAG="$2";       shift 2 ;;
     --hexis-binary)   need_arg "$@"; HEXIS_BINARY="$2";    shift 2 ;;
@@ -419,6 +517,8 @@ while [[ $# -gt 0 ]]; do
     --disable-cpu-mitigations) DISABLE_CPU_MITIGATIONS=true; shift ;;
     --disable-auto-updates)    DISABLE_AUTO_UPDATES=true;    shift ;;
     --no-perch)       INSTALL_PERCH=false;          shift ;;
+    --snapshot-mirror)      need_arg "$@"; SNAPSHOT_MIRROR="$2"; shift 2 ;;
+    --no-snapshot-prefetch) SNAPSHOT_PREFETCH=false;     shift ;;
     --perch-version)  need_arg "$@"; PERCH_VERSION="$2";  shift 2 ;;
     --perch-label)    need_arg "$@"; PERCH_LABEL="$2";    shift 2 ;;
     --swap-size)      need_arg "$@"; SWAP_SIZE="$2";      shift 2 ;;
@@ -459,6 +559,7 @@ RE_SWAP='^[1-9][0-9]*[MG]$'
 RE_REF='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 RE_REPO='^https://[A-Za-z0-9._/-]+$'
 RE_REGION='^[a-z][a-z-]*$'
+RE_BAM_URL='^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$'
 RE_COORD='^-?[0-9]{1,3}(\.[0-9]+)?$'
 RE_SSH_PUBKEY='^[a-z0-9@.-]+ [A-Za-z0-9+/=]+$'
 
@@ -484,9 +585,22 @@ USES_JITO=false
 # Firedancer from that file, exactly as it does for a host that ran Agave.
 IS_FIREDANCER=false
 REAWAKEN="$(dirname "$LIB_DIR")/reawaken.sh"
+FD_YUCA=false
 if [[ "$CLIENT" == "firedancer" ]]; then
   IS_FIREDANCER=true
-  if $FD_VANILLA; then
+  # FireYuca: asked for with --yuca, or named by its release tag
+  if [[ -n "$FD_TAG" ]] && yuca_is_fire_tag "$FD_TAG"; then ENABLE_YUCA=true; fi
+  if $ENABLE_YUCA; then
+    FD_YUCA=true
+    $FD_VANILLA && die "--yuca does not go with --fd-vanilla: FireYuca is a release of its own"
+    [[ -n "$YUCA_TAG" || -n "$YUCA_BINARY" ]] && die "--yuca-tag and --yuca-binary are for AgaveYuca (--client jito). FireYuca is named with --fd-tag or --fd-binary"
+    [[ -z "$FD_TAG" ]] || yuca_is_fire_tag "$FD_TAG" || die "--yuca with --fd-tag ${FD_TAG}: that is not a FireYuca release (v<Firedancer>+fireyuca.<N>)"
+    [[ -n "$FD_CONCORDE_TABLES" || -n "$HEXIS_SIGNER" ]] && die "--concorde-tables and --hexis-signer belong to the Hexis Concorde, not to FireYuca"
+    $ENABLE_HEXIS && die "--hexis does not go with --yuca: FireYuca has no Hexis arb"
+  fi
+  if $FD_YUCA; then
+    :
+  elif $FD_VANILLA; then
     [[ -n "$FD_TAG" ]] && die "--fd-tag names a Hexis release. Vanilla Firedancer has no prebuilt releases: build it and pass --fd-binary <path>"
     [[ -n "$FD_BINARY" ]] || die "--fd-vanilla needs --fd-binary <path>: vanilla Firedancer is published as source only, so build it for the server's CPU first"
     [[ -n "$FD_CONCORDE_TABLES" || -n "$HEXIS_SIGNER" ]] && die "--concorde-tables and --hexis-signer belong to the Hexis Concorde, not to --fd-vanilla"
@@ -527,6 +641,20 @@ fi
 if [[ -n "$JITO_REGION" ]]; then
   [[ "$JITO_REGION" =~ $RE_REGION ]]  || die "--jito-region is not a valid region name: $JITO_REGION"
 fi
+if [[ -n "$SNAPSHOT_MIRROR" ]]; then
+  [[ "$SNAPSHOT_MIRROR" =~ ^https://[A-Za-z0-9._/-]+(,https://[A-Za-z0-9._/-]+)*$ ]] || die "--snapshot-mirror must be https:// URLs separated by commas: $SNAPSHOT_MIRROR"
+fi
+if $ENABLE_BAM; then
+  # Only the Jito client has --bam-url. The Hexis Concorde has no BAM at all.
+  case "$CLIENT" in
+    jito) ;;
+    firedancer) die "--bam needs --client jito: Firedancer has no BAM" ;;
+    *) die "--bam needs --client jito: ${CLIENT} has no --bam-url" ;;
+  esac
+  if [[ -n "$BAM_URL" ]]; then
+    [[ "$BAM_URL" =~ $RE_BAM_URL ]]   || die "--bam-url must be http(s)://<host>[:port]: $BAM_URL"
+  fi
+fi
 [[ "$MIN_IDLE_TIME" =~ ^[0-9]{1,4}$ ]]        || die "--min-idle-time must be a number of minutes: $MIN_IDLE_TIME"
 [[ "$MAX_DELINQUENT_STAKE" =~ ^[0-9]{1,3}$ ]] || die "--max-delinquent-stake must be a percentage: $MAX_DELINQUENT_STAKE"
 if [[ -n "$LEDGER_DISK" ]]; then
@@ -559,6 +687,29 @@ if $ENABLE_XDP; then
   if [[ "$XDP_CPU_CORES" == "$POH_PINNED_CORE" ]]; then
     die "--xdp-cpu-cores ($XDP_CPU_CORES) and --poh-pinned-core ($POH_PINNED_CORE) must differ — XDP and PoH require separate physical cores"
   fi
+fi
+
+if { $YUCA_BUILDERS_FLAG || [[ -n "$YUCA_BUNDLE_STREAMS" ]]; } && ! $ENABLE_YUCA; then
+  die "--yuca-builders and --yuca-bundle-streams only go with --yuca"
+fi
+if $ENABLE_YUCA; then
+  [[ -n "$YUCA_BUILDERS" ]] || die "--yuca needs --yuca-builders <host:port>[,<host:port>]: the builders the Yuca team gave you, primary first"
+  yuca_check_builders "$YUCA_BUILDERS" || exit 1
+  if [[ -n "$YUCA_BUNDLE_STREAMS" ]]; then yuca_check_streams "$YUCA_BUNDLE_STREAMS" || exit 1; fi
+  $ENABLE_BAM && die "--yuca does not go with --bam: the Yuca client and BAM do not run together"
+fi
+# AgaveYuca: jito-solana with the Yuca client, from a public release
+ENABLE_AGAVE_YUCA=false
+if $ENABLE_YUCA && ! $IS_FIREDANCER; then
+  ENABLE_AGAVE_YUCA=true
+  [[ "$CLIENT" == "jito" ]] || die "--yuca needs --client jito (AgaveYuca is a Jito-Solana validator) or --client firedancer (FireYuca)"
+  $ENABLE_HEXIS && die "--yuca does not go with --hexis: each is a validator build of its own"
+  [[ -n "$YUCA_TAG" && -n "$YUCA_BINARY" ]] && die "Pass either --yuca-tag or --yuca-binary, not both"
+  if [[ -n "$YUCA_TAG" ]]; then
+    [[ "$YUCA_TAG" =~ $RE_RELEASE_TAG ]] || die "--yuca-tag is not a valid tag: $YUCA_TAG"
+    yuca_is_agave_tag "$YUCA_TAG" || die "--yuca-tag ${YUCA_TAG} is not an AgaveYuca release (<jito-solana tag>+agaveyuca.<N>)"
+  fi
+  [[ -n "$YUCA_BINARY" && ! -f "$YUCA_BINARY" ]] && die "File not found: $YUCA_BINARY"
 fi
 
 if $ENABLE_HEXIS; then
@@ -607,6 +758,10 @@ fi
 # --build-client asks for it. Decided here because Step 6 (Rust) depends on it.
 BUILD_FROM_SOURCE=true
 if $ENABLE_HEXIS && ! $BUILD_FORCED; then
+  BUILD_FROM_SOURCE=false
+fi
+# So does AgaveYuca
+if $ENABLE_AGAVE_YUCA && ! $BUILD_FORCED; then
   BUILD_FROM_SOURCE=false
 fi
 # Firedancer ships as a binary too; only the Solana CLI is needed beside it
@@ -854,7 +1009,7 @@ fi
 LIVE_AGAVE=false      # sol.service is running
 LIVE_FD=false         # firedancer.service is running
 FD_OWNS_HOST=false    # firedancer.service is running or enabled
-HOST_CLIENT="none"    # hexis | jito | agave | none — the running process, else validator.sh
+HOST_CLIENT="none"    # hexis | yuca | jito | agave | none — the running process, else validator.sh
 HOST_LABEL="nothing"
 LIVE_EXE=""           # binary the running sol.service executes
 if ! $DRY_RUN; then
@@ -875,6 +1030,7 @@ fi
 if [ -z "$FLAGS" ] && [ -f "$HOME/validator.sh" ]; then FLAGS=$(cat "$HOME/validator.sh"); fi
 if [ -z "$FLAGS" ]; then echo "STATE|client|none"
 elif grep -q -- '--arb-config' <<< "$FLAGS"; then echo "STATE|client|hexis"
+elif grep -q -- '--yuca-builders' <<< "$FLAGS"; then echo "STATE|client|yuca"
 elif grep -q -e '--block-engine-url' -e '--tip-payment-program-pubkey' <<< "$FLAGS"; then echo "STATE|client|jito"
 else echo "STATE|client|agave"; fi
 echo "STATE|exe|$EXE"
@@ -885,13 +1041,14 @@ SCRIPT
   [[ "$(host_state fd_active)" == "active" ]] && LIVE_FD=true
   if $LIVE_FD || [[ "$(host_state fd_enabled)" == "enabled" ]]; then FD_OWNS_HOST=true; fi
   HOST_CLIENT=$(host_state client)
-  [[ "$HOST_CLIENT" =~ ^(hexis|jito|agave|none)$ ]] || die "Could not read what ${SOL_HOST} runs today"
+  [[ "$HOST_CLIENT" =~ ^(hexis|yuca|jito|agave|none)$ ]] || die "Could not read what ${SOL_HOST} runs today"
   LIVE_EXE=$(host_state exe)
   # A binary that was replaced on disk reads back as "<path> (deleted)"
   [[ "$LIVE_EXE" =~ ^/[A-Za-z0-9._/+-]+$ ]] || LIVE_EXE=""
 
   case "$HOST_CLIENT" in
     hexis) HOST_LABEL="Jito with the Hexis arb client" ;;
+    yuca)  HOST_LABEL="AgaveYuca (Jito with the Yuca client)" ;;
     jito)  HOST_LABEL="Jito" ;;
     agave) HOST_LABEL="Agave" ;;
     *)     HOST_LABEL="nothing" ;;
@@ -1051,6 +1208,24 @@ if [[ -n "$JITO_REGION" ]]; then
   log_info "NTP server:       $JITO_NTP_SERVER"
 fi
 
+# The BAM node: the one given, else the region's, else Jito's own address that
+# routes to the nearest. BAM takes over ordering only; the Block Engine flags stay.
+if $ENABLE_BAM; then
+  if [[ -z "$BAM_URL" ]]; then
+    BAM_NET="mainnet"; [[ "$NETWORK" == "mainnet" ]] || BAM_NET="testnet"
+    if BAM_CODE=$(bam_region_code "$JITO_REGION"); then
+      BAM_URL="http://${BAM_CODE}.${BAM_NET}.bam.jito.wtf"
+    else
+      BAM_URL="http://${BAM_NET}.bam.jito.wtf"
+      log_warn "No Jito region to pick a BAM node from — using ${BAM_URL}, which routes to the nearest one"
+    fi
+  fi
+  log_info "BAM node:         $BAM_URL"
+  if $ENABLE_HEXIS; then
+    log_warn "--bam with --hexis: BAM orders the block, and whether the Hexis arb still works with it is not confirmed. Ask Hexis before relying on arb rewards."
+  fi
+fi
+
 # --- Prompt for commission if not provided (mainnet; testnet tips are worth nothing, so 0 unless given) ---
 if $USES_JITO && [[ "$NETWORK" == "mainnet" && -z "$COMMISSION_BPS" ]] && ! $DRY_RUN; then
   echo ""
@@ -1069,43 +1244,67 @@ root_script <<'SCRIPT'
 export DEBIAN_FRONTEND=noninteractive
 
 # Package upgrades must never restart a running validator. needrestart (default
-# on Ubuntu 24.04) restarts services whose libraries changed; exclude sol.service.
+# on Ubuntu 24.04) restarts services whose libraries changed; exclude the
+# validator's unit, and Firedancer's for a host that moves to it later. The same
+# file render_needrestart_exclude (lib/remote.sh) writes on existing hosts.
 mkdir -p /etc/needrestart/conf.d
-cat > /etc/needrestart/conf.d/90-arise-sol.conf <<'NREOF'
-# Managed by arise.sh — never auto-restart the validator after a package upgrade
-$nrconf{override_rc}{qr(^sol\.service$)} = 0;
+rm -f /etc/needrestart/conf.d/90-arise-sol.conf
+cat > /etc/needrestart/conf.d/90-validator.conf <<'NREOF'
+# Managed by validator_setup — never restart the validator after a package upgrade
+$nrconf{override_rc}{qr(^(sol|firedancer)\.service$)} = 0;
 NREOF
 
-apt-get update -y
-apt-get upgrade -y
-apt-get install -y \
-  curl \
-  wget \
-  git \
-  vim \
-  jq \
-  htop \
-  iotop \
-  sysstat \
-  fail2ban \
-  ufw \
-  logrotate \
-  nvme-cli \
-  mdadm \
-  ethtool \
-  pciutils \
-  lshw \
-  libssl-dev \
-  libudev-dev \
-  pkg-config \
-  zlib1g-dev \
-  llvm \
-  clang \
-  cmake \
-  make \
-  libprotobuf-dev \
-  protobuf-compiler \
-  libclang-dev
+# fail2ban starts the moment its package is installed and counts the failed
+# logins already in the journal: the probe for a sol user that does not exist
+# yet, and every attempt made before the key was on the server. That bans the
+# address this run comes from, in the middle of the install. Exempt it first.
+# sudo drops SSH_CONNECTION, so it is read from the process that holds it.
+OPERATOR_ADDR=""
+WALK_PID=$$
+while [ -n "$WALK_PID" ] && [ "$WALK_PID" -gt 1 ] && [ -z "$OPERATOR_ADDR" ]; do
+  OPERATOR_ADDR=$(tr '\0' '\n' < "/proc/${WALK_PID}/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=\([^ ]*\) .*/\1/p' | head -n 1)
+  WALK_PID=$(ps -o ppid= -p "$WALK_PID" 2>/dev/null | tr -d ' ')
+done
+if printf '%s' "$OPERATOR_ADDR" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]*:[0-9A-Fa-f:]+$'; then
+  mkdir -p /etc/fail2ban/jail.d
+  F2B_EXEMPT="/etc/fail2ban/jail.d/arise-operator.local"
+  F2B_WANT="# Managed by validator_setup — the address arise.sh was last run from
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 ${OPERATOR_ADDR}"
+  if [ "$(cat "$F2B_EXEMPT" 2>/dev/null)" != "$F2B_WANT" ]; then
+    printf '%s\n' "$F2B_WANT" > "$F2B_EXEMPT"
+    echo "fail2ban will not ban ${OPERATOR_ADDR}, where this run comes from"
+    if systemctl is-active --quiet fail2ban 2>/dev/null; then
+      fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban
+      fail2ban-client unban "$OPERATOR_ADDR" >/dev/null 2>&1 || true
+    fi
+  fi
+else
+  echo "Could not tell which address this run comes from — fail2ban may ban it after failed logins"
+fi
+
+# A run that lost its connection in the middle of an install leaves packages
+# unpacked but not configured, and apt then refuses everything until this is run.
+dpkg --configure -a
+
+# Only what is not there yet is installed, and the system is only upgraded on
+# the run that installs something: a second run of this script, or a run on a
+# host whose validator is up, does not go through apt again.
+BASE_PACKAGES="curl wget git vim jq htop iotop sysstat fail2ban ufw logrotate nvme-cli mdadm ethtool pciutils lshw libssl-dev libudev-dev pkg-config zlib1g-dev llvm clang cmake make libprotobuf-dev protobuf-compiler libclang-dev"
+MISSING=""
+for pkg in $BASE_PACKAGES; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "ok installed"; then
+    MISSING="$MISSING $pkg"
+  fi
+done
+if [ -z "$MISSING" ]; then
+  echo "Base packages are already installed — apt was not run"
+else
+  apt-get update -y
+  apt-get upgrade -y
+  # shellcheck disable=SC2086  # a list of package names
+  apt-get install -y $MISSING
+fi
 SCRIPT
 
 # ---------------------------------------------------------------------------
@@ -1256,7 +1455,9 @@ if [ "$DISABLE_AUTO_UPDATES" = true ]; then
     fi
   done
 else
-  DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades
+  if ! dpkg-query -W -f='${Status}' unattended-upgrades 2>/dev/null | grep -q "ok installed"; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades
+  fi
   systemctl enable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer
   echo "Automatic security updates enabled"
 fi
@@ -1302,13 +1503,19 @@ done
 # Drop Jito NTP config into conf.d (included by main chrony.conf via confdir)
 # This adds the Jito server as preferred without touching the existing config
 mkdir -p /etc/chrony/conf.d
-cat > /etc/chrony/conf.d/jito-ntp.conf <<EOF
-# Jito NTP server (same datacenter, sub-ms accuracy)
-server ${NTP_SERVER} iburst prefer
-EOF
+NTP_CONF=/etc/chrony/conf.d/jito-ntp.conf
+NTP_WANT="# Jito NTP server (same datacenter, sub-ms accuracy)
+server ${NTP_SERVER} iburst prefer"
 
-systemctl enable chrony
-systemctl restart chrony
+# chrony is only restarted when its server changed or it is not running: a
+# restart throws away the clock's sync, which a running validator feels.
+systemctl enable chrony >/dev/null 2>&1
+if [ "$(cat "$NTP_CONF" 2>/dev/null)" = "$NTP_WANT" ] && systemctl is-active --quiet chrony; then
+  echo "chrony already uses ${NTP_SERVER} — not restarted"
+else
+  printf '%s\n' "$NTP_WANT" > "$NTP_CONF"
+  systemctl restart chrony
+fi
 
 chronyc tracking || true
 echo "NTP configured with ${NTP_SERVER}"
@@ -1630,9 +1837,12 @@ if [ "$BUILD_FROM_SOURCE" != true ]; then
   return 0
 fi
 
-# Ensure LIBCLANG_PATH is in profile
+# LIBCLANG_PATH in the profile: wherever this release of Ubuntu puts libclang
+# (llvm-18 on 24.04, llvm-21 on 26.04), asked for at login and not written down.
+# A line an older run wrote for llvm-18 is replaced.
+sed -i '\|^export LIBCLANG_PATH=/usr/lib/llvm-[0-9]*/lib$|d' ~/.profile
 if ! grep -q "LIBCLANG_PATH" ~/.profile; then
-  echo 'export LIBCLANG_PATH=/usr/lib/llvm-18/lib' >> ~/.profile
+  echo 'export LIBCLANG_PATH="$(llvm-config --libdir 2>/dev/null || ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V | tail -1)"' >> ~/.profile
 fi
 
 # Install Rust if not present. The installer is a pinned rustup release, checked
@@ -1669,8 +1879,11 @@ fi
 set +u
 . "$HOME/.cargo/env"
 set -u
-rustup component add rustfmt
-rustup update
+# The toolchain a release builds with is named in its own rust-toolchain.toml
+# and fetched by cargo, so nothing is updated here on every run.
+if ! rustup component list --installed 2>/dev/null | grep -q '^rustfmt'; then
+  rustup component add rustfmt
+fi
 echo "Rust and rustfmt ready: $(rustc --version)"
 SCRIPT
 } | sol_script
@@ -1797,7 +2010,14 @@ if $NEED_BUILD; then
 set +u
 . "$HOME/.cargo/env"
 set -u
-export LIBCLANG_PATH=/usr/lib/llvm-18/lib
+# libclang is in the LLVM this release of Ubuntu ships: 18 on 24.04, 21 on 26.04
+LIBCLANG_PATH=$(llvm-config --libdir 2>/dev/null || ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V | tail -1)
+if ! ls "$LIBCLANG_PATH"/libclang*.so >/dev/null 2>&1; then
+  echo "ERROR: no libclang found (looked in '${LIBCLANG_PATH}') — is libclang-dev installed?" >&2
+  exit 1
+fi
+export LIBCLANG_PATH
+echo "libclang: $LIBCLANG_PATH"
 
 RELEASES="$HOME/.local/share/solana/install/releases"
 TARGET="$RELEASES/$CLIENT_VERSION"
@@ -1829,7 +2049,13 @@ git submodule update --init --recursive
 echo "Building commit $REV ($CLIENT_VERSION)"
 
 mkdir -p "$RELEASES"
-scripts/cargo-install-all.sh --validator-only "$TARGET"
+# --validator-only was replaced by two flags that mean the same; releases
+# before the change know only the old one
+if grep -q -- '--no-build-dev-bins' scripts/cargo-install-all.sh; then
+  scripts/cargo-install-all.sh --no-build-dev-bins --no-build-deprecated-bins "$TARGET"
+else
+  scripts/cargo-install-all.sh --validator-only "$TARGET"
+fi
 test -x "$TARGET/bin/agave-validator"
 printf '%s %s %s\n' "$CLIENT_VERSION" "$REV" "$CLIENT_REPO" > "$TARGET/.arise-build"
 
@@ -1920,18 +2146,6 @@ else
   ln -s unstaked_identity.json ~/identity.json
   echo "identity.json -> unstaked_identity.json"
 fi
-SCRIPT
-
-# ---------------------------------------------------------------------------
-# Step 7c: Create mostly_confirmed_threshold
-# ---------------------------------------------------------------------------
-log_info "Step 7c: Creating mostly_confirmed_threshold"
-
-sol_script <<'SCRIPT'
-cat > ~/mostly_confirmed_threshold <<'EOF'
-0.35 4 1 8
-EOF
-echo "mostly_confirmed_threshold created"
 SCRIPT
 
 # ---------------------------------------------------------------------------
@@ -2311,9 +2525,104 @@ if [[ -n "$METRICS_CONFIG" ]]; then
 "
 fi
 
-# HEXIS_PATH_PREFIX puts the Hexis build ahead of the locally built validator on
-# PATH, so `exec agave-validator` below resolves to it.
-VALIDATOR_PATH="${HEXIS_PATH_PREFIX}${SOL_HOME}/.local/share/solana/install/releases/active_release/bin:${SOL_HOME}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# ---------------------------------------------------------------------------
+# Step 7f: AgaveYuca — the validator binary and the client's flags
+# Reference: https://github.com/yuca-gg/agaveyuca
+# ---------------------------------------------------------------------------
+YUCA_VALIDATOR_FLAGS=""
+YUCA_PATH_PREFIX=""
+if $ENABLE_AGAVE_YUCA; then
+  log_info "Step 7f: Setting up AgaveYuca in ${YUCA_DIR}"
+
+  { emit_vars YUCA_DIR; cat <<'SCRIPT'
+mkdir -p "$YUCA_DIR/releases"
+chmod 700 "$YUCA_DIR"
+echo "yuca dir ready: $YUCA_DIR"
+
+# Interactive shells: the AgaveYuca build ahead of everything else, same as validator.sh
+touch ~/.bashrc ~/.profile
+for rc in ~/.bashrc ~/.profile; do
+  if ! grep -q "$YUCA_DIR:" "$rc"; then
+    echo "export PATH=\"$YUCA_DIR:\$PATH\"" >> "$rc"
+    echo "Added $YUCA_DIR to $rc"
+  fi
+done
+SCRIPT
+  } | sol_script
+
+  # The release is public. It is still downloaded on THIS machine, checked
+  # against the checksum file of its release, and streamed to the server.
+  YUCA_HAVE=false
+  if ! $DRY_RUN && remote "test -x ${YUCA_DIR}/agave-validator" 2>/dev/null; then YUCA_HAVE=true; fi
+  YUCA_DL_DIR=""
+  if [[ -z "$YUCA_BINARY" && -z "$YUCA_TAG" ]] && ! $YUCA_HAVE; then
+    if $DRY_RUN; then
+      YUCA_TAG="<newest AgaveYuca release>"
+    else
+      YUCA_TAG=$(yuca_latest_tag "$YUCA_AGAVE_REPO") || die "Could not read the newest release of ${YUCA_AGAVE_REPO} — pass --yuca-tag <tag>"
+      yuca_is_agave_tag "$YUCA_TAG" || die "The newest release of ${YUCA_AGAVE_REPO} has an unexpected tag: ${YUCA_TAG} — pass --yuca-tag <tag>"
+      log_info "Newest AgaveYuca release: ${YUCA_TAG}"
+    fi
+  fi
+  if [[ -n "$YUCA_TAG" ]]; then
+    if $DRY_RUN; then
+      echo "[DRY RUN] download ${YUCA_AGAVE_ASSET} of ${YUCA_TAG} from ${YUCA_AGAVE_REPO} and check it against the release checksums"
+    else
+      log_info "Downloading AgaveYuca release ${YUCA_TAG} from ${YUCA_AGAVE_REPO}"
+      YUCA_DL_DIR=$(mktemp -d)
+      YUCA_BINARY=$(yuca_download "$YUCA_AGAVE_REPO" "$YUCA_TAG" "$YUCA_AGAVE_ASSET" "$YUCA_DL_DIR") || { rm -rf "$YUCA_DL_DIR"; exit 1; }
+    fi
+  fi
+
+  # Layout as for Hexis: releases/<release>/agave-validator, with agave-validator
+  # a link to the active one. validator.sh execs the link.
+  if $DRY_RUN; then
+    if [[ -n "$YUCA_BINARY" || -n "$YUCA_TAG" ]]; then
+      echo "[DRY RUN] upload ${YUCA_BINARY:-the downloaded binary} -> $SOL_HOST:${YUCA_DIR}/releases/${YUCA_TAG:-<version>}/agave-validator"
+      echo "[DRY RUN] link ${YUCA_DIR}/agave-validator -> releases/${YUCA_TAG:-<version>}/agave-validator"
+    fi
+  elif [[ -n "$YUCA_BINARY" ]]; then
+    sol_write_file "${YUCA_DIR}/agave-validator.incoming" 755 < "$YUCA_BINARY"
+    [[ -n "$YUCA_DL_DIR" ]] && rm -rf "$YUCA_DL_DIR"
+
+    YUCA_VERSION_LINE=$(remote "${YUCA_DIR}/agave-validator.incoming --version 2>/dev/null | head -1" || true)
+    if [[ -z "$YUCA_VERSION_LINE" ]]; then
+      remote "rm -f ${YUCA_DIR}/agave-validator.incoming"
+      die "The AgaveYuca binary does not run on this host (it needs x86-64-v2 and glibc 2.38 or newer: Ubuntu 24.04 or newer)"
+    fi
+    if [[ "$YUCA_VERSION_LINE" != *"client:AgaveYuca"* ]]; then
+      remote "rm -f ${YUCA_DIR}/agave-validator.incoming"
+      die "That binary does not say it is AgaveYuca (its --version should end with client:AgaveYuca): ${YUCA_VERSION_LINE}"
+    fi
+    YUCA_VERSION=$(awk '{print $2}' <<< "$YUCA_VERSION_LINE")
+    YUCA_RELEASE="${YUCA_TAG:-$YUCA_VERSION}"
+    [[ "$YUCA_RELEASE" =~ $RE_RELEASE_TAG ]] || die "Unexpected AgaveYuca version string: $YUCA_RELEASE"
+
+    { emit_vars YUCA_DIR YUCA_RELEASE; cat <<'SCRIPT'
+cd "$YUCA_DIR"
+mkdir -p "releases/$YUCA_RELEASE"
+mv agave-validator.incoming "releases/$YUCA_RELEASE/agave-validator"
+chmod +x "releases/$YUCA_RELEASE/agave-validator"
+ln -s "releases/$YUCA_RELEASE/agave-validator" .agave-validator.next
+mv -T .agave-validator.next agave-validator
+echo "installed releases/$YUCA_RELEASE, active: $(readlink agave-validator)"
+SCRIPT
+    } | sol_script
+    log_info "AgaveYuca validator: ${YUCA_RELEASE} (${YUCA_VERSION})"
+  else
+    log_info "AgaveYuca already installed at ${YUCA_DIR}/agave-validator ($(remote "readlink ${YUCA_DIR}/agave-validator" 2>/dev/null || true)) — no release named, so it is kept"
+  fi
+
+  YUCA_PATH_PREFIX="${YUCA_DIR}:"
+  YUCA_VALIDATOR_FLAGS="    --yuca-builders ${YUCA_BUILDERS} \\
+"
+  [[ -n "$YUCA_BUNDLE_STREAMS" ]] && YUCA_VALIDATOR_FLAGS+="    --yuca-bundle-streams ${YUCA_BUNDLE_STREAMS} \\
+"
+fi
+
+# HEXIS_PATH_PREFIX (or YUCA_PATH_PREFIX) puts that build ahead of the locally
+# built validator on PATH, so `exec agave-validator` below resolves to it.
+VALIDATOR_PATH="${YUCA_PATH_PREFIX}${HEXIS_PATH_PREFIX}${SOL_HOME}/.local/share/solana/install/releases/active_release/bin:${SOL_HOME}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 VALIDATOR_EXEC="agave-validator"
 
 # Step 7d writes the pre-4.3 XDP flag names, which every build since 3.0 takes.
@@ -2338,7 +2647,7 @@ fi
 VALIDATOR_SCRIPT="#!/bin/bash
 PATH=${VALIDATOR_PATH}
 ${VALIDATOR_ENV_EXPORTS}${HEXIS_ENV_EXPORTS}exec ${VALIDATOR_EXEC} \\
-${XDP_VALIDATOR_FLAGS}${HEXIS_VALIDATOR_FLAGS}"
+${XDP_VALIDATOR_FLAGS}${HEXIS_VALIDATOR_FLAGS}${YUCA_VALIDATOR_FLAGS}"
 
 if [[ "$NETWORK" == "mainnet" ]]; then
   VALIDATOR_SCRIPT+="    --identity ${SOL_HOME}/identity.json \\
@@ -2356,6 +2665,8 @@ if [[ "$NETWORK" == "mainnet" ]]; then
     --commission-bps ${COMMISSION_BPS:-0} \\
     --block-engine-url ${JITO_BLOCK_ENGINE:-<FILL_IN_BLOCK_ENGINE_URL>} \\
     --shred-receiver-address ${JITO_SHRED_RECEIVER:-<FILL_IN_SHRED_RECEIVER_ADDRESS>},${DOUBLEZERO_SHRED_RECEIVER} \\
+"
+    $ENABLE_BAM && VALIDATOR_SCRIPT+="    --bam-url ${BAM_URL} \\
 "
   fi
   VALIDATOR_SCRIPT+="    --only-known-rpc \\
@@ -2394,6 +2705,8 @@ else
     --block-engine-url ${JITO_BLOCK_ENGINE:-<FILL_IN_BLOCK_ENGINE_URL>} \\
     --shred-receiver-address ${JITO_SHRED_RECEIVER:-<FILL_IN_SHRED_RECEIVER_ADDRESS>} \\
 "
+    $ENABLE_BAM && VALIDATOR_SCRIPT+="    --bam-url ${BAM_URL} \\
+"
   fi
   VALIDATOR_SCRIPT+="    --only-known-rpc \\
 "
@@ -2420,7 +2733,7 @@ fi
 
 if $KEEP_RUNNING_SETUP; then
   log_info "validator.sh left as it is: it belongs to the ${HOST_LABEL} validator that is running,"
-  log_info "and reawaken.sh stages Firedancer from it"
+  log_info "and Firedancer is staged from it"
 else
   printf '%s' "$VALIDATOR_SCRIPT" | sol_put "${SOL_HOME}/validator.sh" 755
   $DRY_RUN || log_info "validator.sh created"
@@ -2529,7 +2842,7 @@ fi
 systemctl daemon-reload
 systemctl enable sol-fix-mounts.service
 if [ "$KEEP_RUNNING_SETUP" = true ]; then
-  echo "sol-fix-mounts.service enabled; sol.service left as it is — it is the validator running now, and reawaken.sh cutover retires it"
+  echo "sol-fix-mounts.service enabled; sol.service left as it is — it is the validator running now, and the cutover to Firedancer retires it"
 elif [ "$IS_FIREDANCER" = true ]; then
   # This host is for Firedancer. sol.service is written for reference but must
   # not start: there is no Agave binary behind validator.sh.
@@ -2538,7 +2851,7 @@ elif [ "$IS_FIREDANCER" = true ]; then
 elif [ "$HOLD_SOL" = true ]; then
   # Firedancer is this host's validator. Enabling sol.service too would start
   # both at the next boot; reawaken.sh rollback enables it when it takes over.
-  echo "sol-fix-mounts.service enabled; sol.service written but NOT enabled — Firedancer is this host's validator until 'reawaken.sh rollback'"
+  echo "sol-fix-mounts.service enabled; sol.service written but NOT enabled — Firedancer is this host's validator until you switch to this client"
 else
   systemctl enable sol.service
   echo "sol.service and sol-fix-mounts.service created and enabled"
@@ -2649,10 +2962,17 @@ install -d -m 0755 /run/sshd
 
 # sshd uses the FIRST value it sees for each option. The drop-in is named 00-
 # so it is read before cloud-init's 50-cloud-init.conf (which commonly sets
-# PasswordAuthentication yes) and before anything in sshd_config itself.
-if ! grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$MAIN"; then
+# PasswordAuthentication yes). For it to come before sshd_config's own
+# settings too, the Include has to be the first directive there: some
+# providers put "PasswordAuthentication yes" at the top of the file, above the
+# Include Ubuntu ships further down, and those lines would win.
+MAIN_BACKUP=""
+FIRST_DIRECTIVE=$(awk '!/^[[:space:]]*(#|$)/ { print; exit }' "$MAIN")
+if ! grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf[[:space:]]*$' <<< "$FIRST_DIRECTIVE"; then
+  MAIN_BACKUP=$(mktemp)
+  cp -p "$MAIN" "$MAIN_BACKUP"
   sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN"
-  echo "Added sshd_config.d Include to $MAIN"
+  echo "Put the sshd_config.d Include at the top of $MAIN — settings above it were overriding the drop-ins"
 fi
 
 BACKUP=""
@@ -2662,6 +2982,7 @@ if [ -f "$DROPIN" ]; then
 fi
 restore() {
   if [ -n "$BACKUP" ]; then mv "$BACKUP" "$DROPIN"; else rm -f "$DROPIN"; fi
+  if [ -n "$MAIN_BACKUP" ]; then cat "$MAIN_BACKUP" > "$MAIN"; rm -f "$MAIN_BACKUP"; fi
 }
 
 cat > "$DROPIN" <<EOF
@@ -2693,10 +3014,19 @@ for want in "pubkeyauthentication yes" "passwordauthentication no" "kbdinteracti
     exit 1
   fi
 done
-if [ -n "$BACKUP" ]; then rm -f "$BACKUP"; fi
-
-systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh
-echo "SSH hardened and verified: key-only auth, $WANT_ROOT"
+# sshd is only reloaded when the drop-in is new or was changed by this run
+SSH_CHANGED=true
+if [ -n "$BACKUP" ]; then
+  if cmp -s "$BACKUP" "$DROPIN" && [ -z "$MAIN_BACKUP" ]; then SSH_CHANGED=false; fi
+  rm -f "$BACKUP"
+fi
+if [ -n "$MAIN_BACKUP" ]; then rm -f "$MAIN_BACKUP"; fi
+if [ "$SSH_CHANGED" = true ]; then
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh
+  echo "SSH hardened and verified: key-only auth, $WANT_ROOT"
+else
+  echo "SSH hardening already in place and verified (key-only auth, $WANT_ROOT) — sshd not reloaded"
+fi
 SCRIPT
 } | root_script
 
@@ -2745,25 +3075,35 @@ SCRIPT
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-if [ "$PERCH_VERSION" = "latest" ]; then
-  BASE="https://github.com/$PERCH_REPO/releases/latest/download"
+# perch that is already installed is left alone: the installer is only run for
+# a host without it, or when --perch-version names a release it is not on.
+PERCH_HAVE=""
+if command -v perch >/dev/null 2>&1; then
+  PERCH_HAVE=$(perch --version 2>/dev/null | awk '{ print $2; exit }' || true)
+fi
+if [ -n "$PERCH_HAVE" ] && { [ "$PERCH_VERSION" = "latest" ] || [ "${PERCH_VERSION#v}" = "${PERCH_HAVE#v}" ]; }; then
+  echo "perch ${PERCH_HAVE} is already installed — the installer was not run (--perch-version <vX.Y.Z> changes the release)"
 else
-  BASE="https://github.com/$PERCH_REPO/releases/download/$PERCH_VERSION"
-fi
-curl --proto '=https' --tlsv1.2 -fsSL "$BASE/install.sh" -o "$WORK/install.sh"
-# The installer runs as root, so it is checked against the release's own
-# checksum list first. That catches a damaged or swapped file; it comes from the
-# same release, so it is not proof of who published it.
-curl --proto '=https' --tlsv1.2 -fsSL "$BASE/SHA256SUMS" -o "$WORK/SHA256SUMS"
-if ! (cd "$WORK" && grep -E '[[:space:]]\*?install\.sh$' SHA256SUMS | sha256sum -c - >/dev/null 2>&1); then
-  echo "ERROR: perch's install.sh does not match the checksum published with the release — not running it" >&2
-  exit 1
-fi
+  if [ "$PERCH_VERSION" = "latest" ]; then
+    BASE="https://github.com/$PERCH_REPO/releases/latest/download"
+  else
+    BASE="https://github.com/$PERCH_REPO/releases/download/$PERCH_VERSION"
+  fi
+  curl --proto '=https' --tlsv1.2 -fsSL "$BASE/install.sh" -o "$WORK/install.sh"
+  # The installer runs as root, so it is checked against the release's own
+  # checksum list first. That catches a damaged or swapped file; it comes from the
+  # same release, so it is not proof of who published it.
+  curl --proto '=https' --tlsv1.2 -fsSL "$BASE/SHA256SUMS" -o "$WORK/SHA256SUMS"
+  if ! (cd "$WORK" && grep -E '[[:space:]]\*?install\.sh$' SHA256SUMS | sha256sum -c - >/dev/null 2>&1); then
+    echo "ERROR: perch's install.sh does not match the checksum published with the release — not running it" >&2
+    exit 1
+  fi
 
-# The admin user is added to the perch group so it can run 'perch maint'.
-# sol is deliberately not: the validator account must not be able to silence
-# the thing that watches it.
-bash "$WORK/install.sh" --version "$PERCH_VERSION" --operator "$ADMIN_USER"
+  # The admin user is added to the perch group so it can run 'perch maint'.
+  # sol is deliberately not: the validator account must not be able to silence
+  # the thing that watches it.
+  bash "$WORK/install.sh" --version "$PERCH_VERSION" --operator "$ADMIN_USER"
+fi
 
 # Point the starter config at this validator. Only done while the installer's
 # placeholders are still there — an edited config is never touched. The edits
@@ -2805,14 +3145,23 @@ if grep -q 'YOUR_IDENTITY_PUBKEY' "$CFG"; then
     fi
     if command -v prometheus-node-exporter >/dev/null 2>&1; then
       NE_DEFAULTS=/etc/default/prometheus-node-exporter
-      if ! grep -q '^ARGS=.*--web.listen-address=127\.0\.0\.1:9100' "$NE_DEFAULTS" 2>/dev/null; then
+      # The packaged node_exporter leaves out everything under /mnt, which is
+      # where the ledger and the accounts are. The exclude list is its own
+      # default without /mnt.
+      NE_ARGS='--web.listen-address=127.0.0.1:9100 --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|media|var/lib/docker/.+|var/lib/containers/storage/.+)($|/)'
+      if ! grep -qxF "ARGS=\"$NE_ARGS\"" "$NE_DEFAULTS" 2>/dev/null; then
         [ -f "$NE_DEFAULTS" ] && sed -i '/^ARGS=/d' "$NE_DEFAULTS"
-        echo 'ARGS="--web.listen-address=127.0.0.1:9100"' >> "$NE_DEFAULTS"
+        echo "ARGS=\"$NE_ARGS\"" >> "$NE_DEFAULTS"
         systemctl restart prometheus-node-exporter || true
       fi
       systemctl enable prometheus-node-exporter >/dev/null 2>&1 || true
-      printf '\n# This machine: its disks, from node_exporter on loopback.\n[[hosts]]\nname = "%s-hw"\nurl = "http://127.0.0.1:9100/metrics"\nvalidator = "%s"\n' \
-        "$PERCH_LABEL" "$PERCH_LABEL" >> "$NEW"
+      # Named, so that a disk which is gone is an alert and not a quiet absence
+      NE_MOUNTS='"/"'
+      for NE_M in /mnt/ledger /mnt/accounts; do
+        if mountpoint -q "$NE_M" 2>/dev/null; then NE_MOUNTS="$NE_MOUNTS, \"$NE_M\""; fi
+      done
+      printf '\n# This machine: its disks, from node_exporter on loopback.\n[[hosts]]\nname = "%s-hw"\nurl = "http://127.0.0.1:9100/metrics"\nmountpoints = [%s]\nvalidator = "%s"\n' \
+        "$PERCH_LABEL" "$NE_MOUNTS" "$PERCH_LABEL" >> "$NEW"
       HOSTS_NOTE="disks read from node_exporter on 127.0.0.1:9100"
     fi
   else
@@ -2878,6 +3227,41 @@ SCRIPT
 } | root_script
 
 # ---------------------------------------------------------------------------
+# Step 16: The first snapshot, from a mirror
+#
+# Agave downloads its first full snapshot from one known validator, which can
+# take an hour or more. The pre-download reawaken.sh gives Firedancer does the
+# same job here: the newest full snapshot a mirror has is taken only when a
+# known validator serves that same snapshot, so the incremental the validator
+# then fetches from its peers fits it. Never on a host whose validator runs.
+# ---------------------------------------------------------------------------
+if [[ "$NETWORK" == "mainnet" && "$CLIENT" != "firedancer" ]] && $SNAPSHOT_PREFETCH; then
+  PREFETCH_MIRROR="${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR}"
+  log_info "Step 16: Fetching the first snapshot from ${PREFETCH_MIRROR//,/, then }"
+  PREFETCH_KNOWN=$(printf '"%s", ' "${KNOWN_VALIDATORS[@]}")
+  root_script <<SCRIPT
+if systemctl is-active --quiet sol 2>/dev/null; then
+  echo "The validator is running — no snapshot is fetched under it"
+  exit 0
+fi
+# The known validators, in the form the pre-download reads its trusted list in
+PF_KNOWN=\$(mktemp)
+trap 'rm -f "\$PF_KNOWN"' EXIT
+echo 'allow_list = [ ${PREFETCH_KNOWN}]' > "\$PF_KNOWN"
+# A first download has no restart waiting on it: give it longer than a unit start gets
+PF_DEADLINE=\${PF_DEADLINE:-2700}
+(
+# The pre-download is written for the plain shell firedancer.service runs it
+# in: it handles its own failures, and must not be ended by this script's.
+set +euo pipefail
+$(fd_render_snapshot_prefetch "$PREFETCH_MIRROR" "$SNAPSHOTS_PATH" "$SOL_USER" "\$PF_KNOWN" "/dev/null" "" none | sed 's/Firedancer downloads from its peers/the validator downloads its own when it starts/')
+) || true
+SCRIPT
+elif [[ "$NETWORK" == "mainnet" && "$CLIENT" != "firedancer" ]]; then
+  log_info "Step 16: Skipping the snapshot from a mirror (--no-snapshot-prefetch)"
+fi
+
+# ---------------------------------------------------------------------------
 # Record the flags of this run on the host, for the next one. system.sh reads
 # them back to print the command that changes this host's client or version.
 # ---------------------------------------------------------------------------
@@ -2908,10 +3292,16 @@ if $IS_FIREDANCER; then
   # and firewall rules in place and starts nothing; 'cutover' is what starts it.
   REAWAKEN_ARGS=(--host "$SSH_HOST" --ssh-key "$SSH_KEY" --admin-user "$ADMIN_USER")
   STAGE_ARGS=("${REAWAKEN_ARGS[@]}")
+  # What the operator is told to run next is always system.sh, by goal
+  if $FD_YUCA; then FD_GOAL="fireyuca"; elif $FD_VANILLA; then FD_GOAL="vanilla"; else FD_GOAL="firedancer"; fi
   [[ -n "$FD_TAG" ]]    && STAGE_ARGS+=(--fd-tag "$FD_TAG")
   [[ -n "$FD_BINARY" ]] && STAGE_ARGS+=(--fd-binary "$FD_BINARY")
   [[ -n "$FD_CONCORDE_TABLES" ]] && STAGE_ARGS+=(--concorde-tables "$FD_CONCORDE_TABLES")
-  if $FD_VANILLA; then
+  if $FD_YUCA; then
+    # No arb, so no signer: the client's builders instead
+    STAGE_ARGS+=(--yuca --yuca-builders "$YUCA_BUILDERS")
+    [[ -n "$YUCA_BUNDLE_STREAMS" ]] && STAGE_ARGS+=(--yuca-bundle-streams "$YUCA_BUNDLE_STREAMS")
+  elif $FD_VANILLA; then
     # No arb, so no signer. On testnet nothing here names Jito's tip programs
     # for reawaken.sh to guess at: validator.sh carries them.
     STAGE_ARGS+=(--vanilla)
@@ -2922,68 +3312,68 @@ if $IS_FIREDANCER; then
   fi
 
   if $DRY_RUN; then
-    log_info "[DRY RUN] would now stage Firedancer with:"
-    log_info "  $REAWAKEN stage ${STAGE_ARGS[*]}"
+    log_info "[DRY RUN] would now stage Firedancer (reawaken.sh stage ${STAGE_ARGS[*]})"
   else
-    log_info "Host is provisioned. Staging Firedancer with reawaken.sh (this starts nothing):"
-    log_info "  $REAWAKEN stage ${STAGE_ARGS[*]}"
+    log_info "Host is provisioned. Staging Firedancer (this starts nothing)"
     echo ""
     # The sudo password is handed to the child through its environment so it is
     # not asked for twice. It never reaches a command line.
     if ! SUDO_PASS="$SUDO_PASS" "$REAWAKEN" stage "${STAGE_ARGS[@]}"; then
-      log_error "Staging Firedancer did not finish. The host itself is set up; fix the cause and run:"
-      log_error "  $REAWAKEN stage ${STAGE_ARGS[*]}"
+      log_error "Staging Firedancer did not finish. The host itself is set up; fix the cause and run the"
+      log_error "same command again. It carries on from here."
       exit 1
     fi
   fi
   log_info ""
   if $LIVE_FD; then
     log_info "Firedancer is already running on this host. To move it onto the staged release:"
-    log_info "  $REAWAKEN upgrade ${STAGE_ARGS[*]}"
+    log_info "  $(system_cmd "$FD_GOAL")"
   elif $KEEP_RUNNING_SETUP && $RESTART; then
-    log_info "--restart: handing over to reawaken.sh cutover, which waits for a restart"
-    log_info "window, stops ${HOST_LABEL} and starts Firedancer. It asks first."
+    log_info "--restart: going on to the cutover, which waits for a restart window, stops"
+    log_info "${HOST_LABEL} and starts Firedancer. It asks first."
     echo ""
     SUDO_PASS="$SUDO_PASS" "$REAWAKEN" cutover "${REAWAKEN_ARGS[@]}" ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"} || {
       log_error "The cutover did not finish. Run it again with:"
-      log_error "  $REAWAKEN cutover ${REAWAKEN_ARGS[*]}"
+      log_error "  $(system_cmd "$FD_GOAL")"
       exit 1
     }
   elif $KEEP_RUNNING_SETUP; then
     log_info "Next steps:"
     log_info "  ${HOST_LABEL} is still what runs here. Move to Firedancer with:"
-    log_info "    $REAWAKEN cutover ${REAWAKEN_ARGS[*]}"
-    log_info "  and back again with:"
-    log_info "    $REAWAKEN rollback ${REAWAKEN_ARGS[*]}"
+    log_info "    $(system_cmd "$FD_GOAL")"
+    log_info "  and back again with the goal for the client it runs now (jito, agave, hexis or agaveyuca)."
   else
     log_info "Next steps:"
-    log_info "  1. Review the settings:        ${SSH_CMD} $SOL_HOST 'cat ~/validator.sh'"
-    log_info "  2. Start Firedancer:           $REAWAKEN cutover ${REAWAKEN_ARGS[*]}"
-    log_info "     Nothing is running yet, so there is nothing to stop — cutover checks the"
-    log_info "     config, asks once, and starts firedancer.service."
+    log_info "  1. Review the settings:        ${SSH_CMD} $SOL_HOST 'cat ~/firedancer/config.toml'"
+    log_info "  2. Start Firedancer:           $(system_cmd "$FD_GOAL")"
+    log_info "     Nothing is running yet, so there is nothing to stop: it checks the config,"
+    log_info "     asks once, and starts firedancer.service."
     log_info ""
-    log_info "validator.sh on this host is the record of its settings; reawaken.sh reads it."
-    log_info "There is no Agave client behind it. To have one to fall back to, run this"
-    log_info "script again with --client jito or --client agave: it is installed beside"
-    log_info "Firedancer and 'reawaken.sh rollback' then switches to it."
+    log_info "Firedancer runs from ~/firedancer/config.toml. ~/validator.sh is also on the"
+    log_info "host, as the record of the settings that config was written from, and is read"
+    log_info "again on an upgrade. There is no Agave client behind it. To have one to fall"
+    log_info "back to, use the goal for it: it is installed beside Firedancer, and you are"
+    log_info "asked before anything is switched."
+    log_info "  $(system_cmd jito)"
   fi
 elif $HOLD_SOL; then
   # Firedancer runs here; an Agave-family client was just installed beside it.
   REAWAKEN_ARGS=(--host "$SSH_HOST" --ssh-key "$SSH_KEY" --admin-user "$ADMIN_USER")
+  if $ENABLE_AGAVE_YUCA; then CLIENT_GOAL="agaveyuca"; elif $ENABLE_HEXIS; then CLIENT_GOAL="hexis"; else CLIENT_GOAL="$CLIENT"; fi
   log_info "${CLIENT} is installed beside Firedancer, which is still this host's validator."
   if $RESTART && ! $DRY_RUN; then
     [[ -x "$REAWAKEN" ]] || die "Missing $REAWAKEN — run this from a checkout"
-    log_info "--restart: handing over to reawaken.sh rollback, which waits for a restart"
-    log_info "window, stops Firedancer and starts ${CLIENT} from validator.sh. It asks first."
+    log_info "--restart: going on to the switch, which waits for a restart window, stops"
+    log_info "Firedancer and starts ${CLIENT} from validator.sh. It asks first."
     echo ""
     SUDO_PASS="$SUDO_PASS" "$REAWAKEN" rollback "${REAWAKEN_ARGS[@]}" ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"} || {
       log_error "The switch did not finish. Run it again with:"
-      log_error "  $REAWAKEN rollback ${REAWAKEN_ARGS[*]}"
+      log_error "  $(system_cmd "$CLIENT_GOAL")"
       exit 1
     }
   else
     log_info "Switch to it with:"
-    log_info "  $REAWAKEN rollback ${REAWAKEN_ARGS[*]}"
+    log_info "  $(system_cmd "$CLIENT_GOAL")"
     log_info "Until then nothing changes: sol.service is not enabled."
   fi
 elif $LIVE_AGAVE; then
@@ -3016,7 +3406,7 @@ SCRIPT
     remote "$RESTART_CMD" || die "The validator did not exit cleanly — check it: ${SSH_CMD} $SOL_HOST 'tail -50 ${VALIDATOR_LOG}'"
     RESTARTED=false
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-      sleep 2
+      sleep "$START_POLL_SECONDS"
       if [[ "$(remote "systemctl is-active sol" 2>/dev/null || true)" == "active" ]]; then RESTARTED=true; break; fi
     done
     if $RESTARTED; then
@@ -3030,19 +3420,83 @@ SCRIPT
     fi
     log_info "  Monitor catchup:  ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
   else
-    log_info "Restart it at a safe moment — run this script again with --restart, or by hand:"
+    log_info "Restart it at a safe moment — run the same command again with --restart, or by hand:"
     log_info "  ${SSH_CMD} $SOL_HOST '${RESTART_CMD}'"
     log_info "(exit waits for a window with no leader slot; systemd then starts the new setup)"
   fi
 else
-  log_info "Next steps:"
-  log_info "  1. Review the startup script:  ${SSH_CMD} $SOL_HOST 'cat ~/validator.sh'"
-  log_info "  2. Start the validator:        ${SSH_CMD} -t $ADMIN_HOST 'sudo systemctl start sol'"
-  log_info "  3. Check logs:                 ${SSH_CMD} $SOL_HOST 'tail -f ${VALIDATOR_LOG}'"
-  log_info "  4. Monitor catchup:            ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
-  log_info "  5. Check validator status:     ${SSH_CMD} $SOL_HOST 'agave-validator --ledger ${LEDGER_PATH} monitor'"
-  log_info ""
-  log_info "The validator service is enabled but NOT started automatically."
+  # Read as the validator user: neither needs root
+  REBOOT_PENDING=false
+  if ! $DRY_RUN && [[ "$(remote "test -f /var/run/reboot-required && echo yes || echo no" 2>/dev/null || true)" == "yes" ]]; then
+    REBOOT_PENDING=true
+  fi
+  if $START && $DRY_RUN; then
+    log_info "[DRY RUN] --start: would reboot the server if the package upgrades ask for one,"
+    log_info "[DRY RUN]   start sol.service, and wait for it to report active"
+  elif $START; then
+    if $REBOOT_PENDING; then
+      log_info "--start: the server needs a reboot after the package upgrades — rebooting it now"
+      log_info "sol.service is enabled, so the validator starts with the server"
+      BOOT_BEFORE=$(remote "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)
+      # Detached, so the connection closes before the server goes down
+      root_script <<'SCRIPT'
+nohup sh -c 'sleep 2; systemctl reboot' >/dev/null 2>&1 &
+SCRIPT
+      BACK=false
+      for _ in $(seq 1 60); do
+        sleep "$REBOOT_POLL_SECONDS"
+        BOOT_NOW=$(remote "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)
+        if [[ -n "$BOOT_NOW" && "$BOOT_NOW" != "$BOOT_BEFORE" ]]; then BACK=true; break; fi
+      done
+      if ! $BACK; then
+        log_error "The server did not come back within 10 minutes of the reboot. Once it is up:"
+        log_error "  ${SSH_CMD} $SOL_HOST 'systemctl is-active sol'"
+        exit 1
+      fi
+      log_info "The server is back up"
+    else
+      log_info "--start: starting sol.service"
+      root_script <<'SCRIPT'
+systemctl start sol
+SCRIPT
+    fi
+    # Up, and still up a little later: a validator that cannot start exits within seconds
+    STARTED=false
+    for _ in $(seq 1 15); do
+      sleep "$START_POLL_SECONDS"
+      if [[ "$(remote "systemctl is-active sol" 2>/dev/null || true)" == "active" ]]; then STARTED=true; break; fi
+    done
+    if $STARTED; then
+      sleep "$START_SETTLE_SECONDS"
+      [[ "$(remote "systemctl is-active sol" 2>/dev/null || true)" == "active" ]] || STARTED=false
+    fi
+    if ! $STARTED; then
+      log_error "sol.service is not running. Check it:"
+      log_error "  ${SSH_CMD} -t $ADMIN_HOST 'sudo systemctl status sol'"
+      log_error "  ${SSH_CMD} $SOL_HOST 'tail -50 ${VALIDATOR_LOG}'"
+      exit 1
+    fi
+    log_info "The validator is running. It loads the snapshot and then catches up, which takes a while."
+    log_info "  Check logs:                 ${SSH_CMD} $SOL_HOST 'tail -f ${VALIDATOR_LOG}'"
+    log_info "  Monitor catchup:            ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
+    log_info "  Check validator status:     ${SSH_CMD} $SOL_HOST 'agave-validator --ledger ${LEDGER_PATH} monitor'"
+  else
+    log_info "Next steps:"
+    log_info "  1. Review the startup script:  ${SSH_CMD} $SOL_HOST 'cat ~/validator.sh'"
+    if $REBOOT_PENDING; then
+      log_info "  2. Reboot the server — the package upgrades ask for it, and the validator"
+      log_info "     starts with it:             ${SSH_CMD} -t $ADMIN_HOST 'sudo reboot'"
+    else
+      log_info "  2. Start the validator:        ${SSH_CMD} -t $ADMIN_HOST 'sudo systemctl start sol'"
+    fi
+    log_info "  3. Check logs:                 ${SSH_CMD} $SOL_HOST 'tail -f ${VALIDATOR_LOG}'"
+    log_info "  4. Monitor catchup:            ${SSH_CMD} $SOL_HOST 'solana catchup --our-localhost'"
+    log_info "  5. Check validator status:     ${SSH_CMD} $SOL_HOST 'agave-validator --ledger ${LEDGER_PATH} monitor'"
+    log_info ""
+    log_info "The validator service is enabled but NOT started automatically. Run this script"
+    log_info "again with --start to have it done for you. Start it through the service, not by"
+    log_info "running validator.sh: only the service has the capabilities the validator needs."
+  fi
   if $RESTART && $DRY_RUN; then
     log_info "[DRY RUN] --restart: if a validator is running, would wait for a restart window"
     log_info "[DRY RUN]   (min-idle-time ${MIN_IDLE_TIME}m, max-delinquent-stake ${MAX_DELINQUENT_STAKE}%) and restart it onto this setup"
@@ -3054,7 +3508,7 @@ if $PERCH_INSTALLED; then
   log_info ""
   log_info "perch (watchtower) is installed and pointed at this validator, but not started."
   log_info "As ${ADMIN_USER} on the server:"
-  log_info "  1. sudo nano /etc/perch/env          — Telegram / PagerDuty / heartbeat secrets"
+  log_info "  1. sudo vim /etc/perch/env           — Telegram / PagerDuty / heartbeat secrets"
   log_info "     (delete the section of any channel you do not use from /etc/perch/config.toml)"
   log_info "  2. sudo bash -c 'set -a; . /etc/perch/env; perch --check-config'"
   log_info "  3. sudo systemctl enable --now perch"
@@ -3064,6 +3518,23 @@ if $PERCH_INSTALLED; then
   fi
 fi
 
+if $ENABLE_AGAVE_YUCA; then
+  log_info ""
+  log_info "AgaveYuca: validator.sh runs ${YUCA_DIR}/agave-validator with builders ${YUCA_BUILDERS//,/, then }."
+  YUCA_STAKED=""; YUCA_STANDBY=""; YUCA_IP=""
+  if ! $DRY_RUN; then
+    YUCA_STAKED=$(remote "${HEXIS_KEYGEN} pubkey ${SOL_HOME}/staked_identity.json" 2>/dev/null || true)
+    YUCA_STANDBY=$(remote "${HEXIS_KEYGEN} pubkey ${SOL_HOME}/unstaked_identity.json" 2>/dev/null || true)
+    [[ "$YUCA_STAKED" =~ $RE_PUBKEY ]] || YUCA_STAKED=""
+    [[ "$YUCA_STANDBY" =~ $RE_PUBKEY ]] || YUCA_STANDBY=""
+    [[ "$SSH_HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && YUCA_IP="$SSH_HOST"
+  fi
+  while IFS= read -r line; do log_info "$line"; done < <(yuca_tell_team "$YUCA_STAKED" "$YUCA_STANDBY" "$YUCA_IP")
+  log_info "Once the validator has caught up, both sessions should be healthy:"
+  log_info "  ${SSH_CMD} $SOL_HOST '${YUCA_DIR}/agave-validator --ledger ${LEDGER_PATH} get-yuca-config'"
+  log_info "No builder takes the block until the Block Engine has reported a block builder;"
+  log_info "until then, and whenever no builder is active, the validator builds its own blocks."
+fi
 if $ENABLE_HEXIS; then
   log_info ""
   log_info "Hexis arb client:"
@@ -3093,7 +3564,7 @@ if $ENABLE_HEXIS; then
   else
     log_info ""
     log_info "  Flash loans are OFF — arb-config.toml has no [flash_loan] table."
-    log_info "  To turn them on, either re-run with the marginfi account Hexis issued, or"
+    log_info "  To turn them on, either run the same command again with the marginfi account Hexis issued, or"
     log_info "  create your own once this host is up:"
     log_info "    1. Fund the arb signer (${HEXIS_SIGNER_PUBKEY:-see above}) — it pays for the account"
     if $HEXIS_SETUP_INSTALLED; then
@@ -3102,7 +3573,7 @@ if $ENABLE_HEXIS; then
       log_info "    2. Install hexis-setup (--hexis-setup-binary, or a release that ships it),"
       log_info "       then run: ${HEXIS_DIR}/hexis-setup marginfi create   # see marginfi.md"
     fi
-    log_info "    3. Re-run arise.sh with --hexis-marginfi-account <PUBKEY> and restart the"
+    log_info "    3. Run the same command again with --hexis-marginfi-account <PUBKEY> and restart the"
     log_info "       validator — arb-config.toml is only read at boot"
   fi
 fi

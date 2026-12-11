@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Stub curl, for what the scripts fetch on the operator's own machine: the
+# public Yuca releases. A release asset is written as a fake file, and the
+# checksum file is made from whatever sits beside it, so the real verification
+# runs. Anything else fails the way an unreachable host does.
+#   STUB_YUCA_LATEST       tag the "latest release" API call answers with
+#   STUB_YUCA_NO_CHECKSUMS 1: the release has no checksum file
+#   STUB_YUCA_BAD_SUM      1: the checksum file does not match the asset
+[[ -n "${STUB_LOG:-}" ]] && printf 'curl %s\n' "$*" >> "$STUB_LOG"
+out=""; url=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o) out="$2"; shift 2 ;;
+    -m|-H|--proto) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  https://api.github.com/repos/*/releases/latest)
+    [[ -n "${STUB_YUCA_LATEST:-}" ]] || exit 22
+    printf '{\n  "tag_name": "%s",\n  "name": "x"\n}\n' "$STUB_YUCA_LATEST" ;;
+  https://github.com/*/releases/download/*)
+    [[ -n "$out" ]] || exit 2
+    name="${url##*/}"; name="${name//%2B/+}"
+    case "$name" in
+      *_checksums.txt)
+        [[ "${STUB_YUCA_NO_CHECKSUMS:-0}" == 1 ]] && exit 22
+        : > "$out"
+        for f in "$(dirname "$out")"/*; do
+          [[ "$f" == "$out" ]] && continue
+          sum=$(shasum -a 256 "$f" | awk '{print $1}')
+          [[ "${STUB_YUCA_BAD_SUM:-0}" == 1 ]] && sum="0000${sum:4}"
+          printf '%s  %s\n' "$sum" "$(basename "$f")" >> "$out"
+        done ;;
+      *) printf 'FAKE-%s' "$name" > "$out" ;;
+    esac ;;
+  *) exit 7 ;;
+esac
+exit 0

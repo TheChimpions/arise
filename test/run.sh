@@ -323,6 +323,7 @@ fi
 if should_run "client"; then
 group "clients and security model"
   F="$ROOT/test/fixtures"
+  source "${ROOT}/lib/hexis.sh"
   PK=7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2
   cl_base=(--host 1.2.3.4 --vote-account "$PK" --network mainnet --commission-bps 0
            --jito-region frankfurt --no-auto-disks --dry-run
@@ -347,8 +348,132 @@ group "clients and security model"
   it "the Agave and Firedancer paths name the same merkle authority"
   assert_eq "$(grep -c "JITO_MERKLE_AUTHORITY_MAINNET=\"$(sed -n 's/^FD_TIP_DISTRIBUTION_AUTHORITY="\(.*\)"$/\1/p' "$ROOT/lib/firedancer.sh")\"" "$ROOT/arise.sh")" "1"
 
+  it "finishes a package install an earlier run was cut off in, before asking apt for anything"
+  assert_order "$out" "dpkg --configure -a" "apt-get update -y"
+
+  it "the build finds libclang where the host has it, with no LLVM version written in"
+  assert_contains "$out" 'LIBCLANG_PATH=$(llvm-config --libdir'
+  assert_not_contains "$out" "LIBCLANG_PATH=/usr/lib/llvm-18/lib"
+
+  it "exempts the address the run comes from before fail2ban is installed"
+  assert_order "$out" 'ignoreip = 127.0.0.1/8 ::1 ${OPERATOR_ADDR}' "apt-get update -y"
+  assert_contains "$out" 'fail2ban-client unban "$OPERATOR_ADDR"'
+
+  # The line that reads the address out of a process environment, run on a scratch file
+  operator_read="$(grep -m1 '^  OPERATOR_ADDR=\$(tr ' <<<"$out")"
+  operator_check="$(grep -m1 '^if printf .*OPERATOR_ADDR.* grep -Eq' <<<"$out")"
+  environ_file="$(mktemp)"
+  printf 'HOME=/root\0SSH_CONNECTION=203.0.113.7 5000 10.0.0.1 22\0LANG=C\0' > "$environ_file"
+  it "reads the address from SSH_CONNECTION of the process that holds it"
+  assert_contains "$operator_read" '"/proc/${WALK_PID}/environ"'
+  # shellcheck disable=SC2034  # OPERATOR_ADDR is set by the eval'd line
+  assert_eq "$(eval "${operator_read//\"\/proc\/\$\{WALK_PID\}\/environ\"/\"\$environ_file\"}"; echo "$OPERATOR_ADDR")" "203.0.113.7"
+  rm -f "$environ_file"
+  it "takes only an address"
+  accepts_addr() { ( OPERATOR_ADDR="$1"; eval "${operator_check} echo yes; else echo no; fi" ); }
+  assert_eq "$(accepts_addr 203.0.113.7)" "yes"
+  assert_eq "$(accepts_addr 2001:db8::7)" "yes"
+  assert_eq "$(accepts_addr '1.2.3.4 0.0.0.0/0')" "no"
+  assert_eq "$(accepts_addr '')" "no"
+
+  it "apt is only run for base packages that are missing"
+  assert_order "$out" 'if [ -z "$MISSING" ]; then' 'apt-get update -y'
+  assert_contains "$out" 'apt-get install -y $MISSING'
+
+  it "chrony is not restarted when it already uses the server"
+  assert_contains "$out" 'echo "chrony already uses ${NTP_SERVER} — not restarted"'
+
+  it "rust is not updated on every run"
+  assert_not_contains "$out" "rustup update"
+
+  it "sshd is not reloaded when the hardening is already in place"
+  assert_contains "$out" 'if cmp -s "$BACKUP" "$DROPIN" && [ -z "$MAIN_BACKUP" ]; then SSH_CHANGED=false; fi'
+
+  # The lines that decide whether sshd_config needs the Include at its top, run on scratch files
+  sshd_dir="$(mktemp -d)"
+  first_directive="$(printf '%s\n' "$out" | grep -m1 '^FIRST_DIRECTIVE=')"
+  include_test="$(printf '%s\n' "$out" | grep -m1 "^if ! grep -Eqi .*Include.*FIRST_DIRECTIVE")"
+  # shellcheck disable=SC2034  # MAIN is read by the eval'd lines
+  needs_include() { ( MAIN="$1"; eval "$first_directive"; eval "${include_test} echo needed; else echo fine; fi" ); }
+  printf '%s\n' '# comment' 'PermitRootLogin yes' 'PasswordAuthentication yes' '' 'Include /etc/ssh/sshd_config.d/*.conf' > "$sshd_dir/provider"
+  printf '%s\n' '# comment' '' 'Include /etc/ssh/sshd_config.d/*.conf' 'PasswordAuthentication yes' > "$sshd_dir/stock"
+  it "an sshd_config with settings above its Include gets the Include put first"
+  assert_eq "$(needs_include "$sshd_dir/provider")" "needed"
+  it "one whose first setting is the Include is left alone"
+  assert_eq "$(needs_include "$sshd_dir/stock")" "fine"
+  rm -rf "$sshd_dir"
+
+  it "a host without perch is not asked for perch's version, which would end the step"
+  assert_order "$out" 'if command -v perch >/dev/null 2>&1; then' 'PERCH_HAVE=$(perch --version'
+
+  it "perch that is already installed is not installed again"
+  assert_order "$out" 'is already installed — the installer was not run' 'bash "$WORK/install.sh" --version'
+
+  it "nothing writes mostly_confirmed_threshold any more"
+  assert_not_contains "$out" "mostly_confirmed_threshold"
+
+  mirrors="$(sed -n 's/^FD_SNAPSHOT_MIRROR="\(.*\)"$/\1/p' "$ROOT/lib/firedancer.sh")"
+  it "a mainnet Jito host gets its first snapshot from the mirror, vouched for by its known validators"
+  assert_contains "$out" "Step 16: Fetching the first snapshot from ${mirrors//,/, then }"
+  assert_contains "$out" "echo 'allow_list = [ \"7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2\", "
+  assert_contains "$out" 'PF_CONFIG="$PF_KNOWN"'
+  assert_contains "$out" "PF_MIRROR=\"${mirrors}\""
+
+  it "and never under a validator that is running"
+  assert_order "$out" 'if systemctl is-active --quiet sol 2>/dev/null; then' 'PF_MIRROR='
+
+  it "a failed download is left to the validator, and says so in its own words"
+  assert_contains "$out" "pf_main || echo \"snapshot pre-download: failed — the validator downloads its own when it starts\""
+  assert_not_contains "$out" "Firedancer downloads from its peers"
+
+  it "--no-snapshot-prefetch leaves the first snapshot to the validator"
+  nsp="$(arise "${cl_base[@]}" --no-xdp --no-snapshot-prefetch)"
+  assert_contains "$nsp" "Step 16: Skipping the snapshot from a mirror"
+  assert_not_contains "$nsp" "PF_MIRROR="
+
+  it "--snapshot-mirror names the mirrors, and takes only https addresses"
+  assert_contains "$(arise "${cl_base[@]}" --no-xdp --snapshot-mirror https://m.test/mainnet)" 'PF_MIRROR="https://m.test/mainnet"'
+  nsp="$(arise "${cl_base[@]}" --no-xdp --snapshot-mirror 'http://m.test/$(id)')"; rc=$?
+  assert_eq "$rc" "1"
+  assert_contains "$nsp" "--snapshot-mirror must be https:// URLs"
+
+  it "jito is not pointed at BAM unless asked"
+  assert_not_contains "$out" "--bam-url"
+
+  bam_out="$(arise "${cl_base[@]}" --no-xdp --bam)"
+  it "--bam adds the BAM node of the Jito region, after the Block Engine flags it keeps"
+  assert_contains "$bam_out" "    --bam-url http://fra.mainnet.bam.jito.wtf \\"
+  assert_order "$bam_out" "--block-engine-url https://frankfurt.mainnet.block-engine.jito.wtf" "--bam-url http://fra.mainnet.bam.jito.wtf"
+  assert_contains "$bam_out" "--shred-receiver-address 64.130.50.14:1002,233.84.178.1:7733 \\"
+
+  it "--bam-url names the node itself"
+  assert_contains "$(arise "${cl_base[@]}" --no-xdp --bam-url http://ams.mainnet.bam.jito.wtf)" "    --bam-url http://ams.mainnet.bam.jito.wtf \\"
+
+  it "--bam-url takes nothing that is not a plain http(s) address"
+  bam_bad="$(arise "${cl_base[@]}" --no-xdp --bam-url 'http://x.test/$(id)')"; rc=$?
+  assert_eq "$rc" "1"
+  assert_contains "$bam_bad" "--bam-url must be http(s)://<host>[:port]"
+
+  it "--bam is refused for plain Agave, which has no --bam-url"
+  bam_bad="$(arise "${cl_base[@]}" --no-xdp --client agave --client-version v4.4.1 --bam)"; rc=$?
+  assert_eq "$rc" "1"
+  assert_contains "$bam_bad" "--bam needs --client jito: agave has no --bam-url"
+
+  it "--bam is refused for Firedancer, which has no BAM"
+  bam_bad="$(arise "${cl_base[@]}" --client firedancer --fd-tag v1.2.3 --bam)"; rc=$?
+  assert_eq "$rc" "1"
+  assert_contains "$bam_bad" "Firedancer has no BAM"
+
   tn_out="$(STUB_RESPONSES=$F/host-fresh.responses arise --host 1.2.3.4 --vote-account "$PK" --network testnet \
         --jito-region dallas --no-auto-disks --no-xdp --dry-run --ssh-key "$WORK/key" --identity "$WORK/id.json")"
+  it "--bam on testnet uses the testnet node of the region"
+  assert_contains "$(STUB_RESPONSES=$F/host-fresh.responses arise --host 1.2.3.4 --vote-account "$PK" --network testnet \
+        --jito-region dallas --no-auto-disks --no-xdp --dry-run --ssh-key "$WORK/key" --identity "$WORK/id.json" --bam)" \
+    "    --bam-url http://dfw.testnet.bam.jito.wtf \\"
+
+  it "testnet gets no snapshot from the mirror, which holds mainnet only"
+  assert_not_contains "$tn_out" "Step 16"
+
   it "jito on testnet gets the testnet Block Engine and shred receiver"
   assert_contains "$tn_out" "--block-engine-url https://dallas.testnet.block-engine.jito.wtf \\"
   assert_contains "$tn_out" "--shred-receiver-address 141.98.218.12:1002 \\"
@@ -434,7 +559,10 @@ group "clients and security model"
   printf '#!/bin/sh\necho "$@" >> "%s/systemctl.calls"\n' "$ne_dir" > "$ne_dir/bin/systemctl"
   printf '#!/bin/sh\necho "$@" >> "%s/apt.calls"\n[ -n "$APT_FAILS" ] && exit 100\nprintf "#!/bin/sh\\n" > "%s/bin/prometheus-node-exporter"; chmod +x "%s/bin/prometheus-node-exporter"\n' \
     "$ne_dir" "$ne_dir" "$ne_dir" > "$ne_dir/bin/apt-get"
-  chmod +x "$ne_dir/bin/sed" "$ne_dir/bin/systemctl" "$ne_dir/bin/apt-get"
+  # A host with a ledger disk and no separate accounts disk
+  printf '#!/bin/sh\n[ "$2" = "/mnt/ledger" ]\n' > "$ne_dir/bin/mountpoint"
+  chmod +x "$ne_dir/bin/sed" "$ne_dir/bin/systemctl" "$ne_dir/bin/apt-get" "$ne_dir/bin/mountpoint"
+  NE_WANT_ARGS='ARGS="--web.listen-address=127.0.0.1:9100 --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|media|var/lib/docker/.+|var/lib/containers/storage/.+)($|/)"'
   ne_starter() { printf '%s\n' '[[validators]]' 'label = "val-1"' '' '[digest]' 'enabled = false' > "$ne_dir/new.toml"; }
   # shellcheck disable=SC2034  # NEW and PERCH_LABEL are read by the lifted script
   ne_run() { ( PATH="$ne_dir/bin:$PATH"; NEW="$ne_dir/new.toml"; PERCH_LABEL="val-1"; eval "$ne_block
@@ -447,12 +575,20 @@ group "clients and security model"
   ne_out="$(ne_run)"
   it "a fresh install gets node_exporter, answering on loopback only"
   assert_contains "$(cat "$ne_dir/apt.calls")" "install -y --no-install-recommends prometheus-node-exporter"
-  assert_eq "$(grep '^ARGS=' "$ne_dir/defaults")" 'ARGS="--web.listen-address=127.0.0.1:9100"'
+  assert_contains "$(grep '^ARGS=' "$ne_dir/defaults")" 'ARGS="--web.listen-address=127.0.0.1:9100 '
   assert_contains "$(cat "$ne_dir/systemctl.calls")" "restart prometheus-node-exporter"
 
+  it "node_exporter is told not to leave out /mnt, where the ledger and accounts are"
+  assert_eq "$(grep '^ARGS=' "$ne_dir/defaults")" "$NE_WANT_ARGS"
+  assert_not_contains "$(grep '^ARGS=' "$ne_dir/defaults")" "|mnt|"
+
   it "and perch gets a [[hosts]] entry for this machine, tied to its validator"
-  assert_eq "$(sed -n '/^\[\[hosts\]\]/,$p' "$ne_dir/new.toml")" "$(printf '%s\n' '[[hosts]]' 'name = "val-1-hw"' 'url = "http://127.0.0.1:9100/metrics"' 'validator = "val-1"')"
+  assert_eq "$(sed -n '/^\[\[hosts\]\]/,$p' "$ne_dir/new.toml")" "$(printf '%s\n' '[[hosts]]' 'name = "val-1-hw"' 'url = "http://127.0.0.1:9100/metrics"' 'mountpoints = ["/", "/mnt/ledger"]' 'validator = "val-1"')"
   assert_contains "$ne_out" "disks read from node_exporter on 127.0.0.1:9100"
+
+  it "the entry names the disks that are mounted, so one that goes missing is noticed"
+  assert_contains "$(cat "$ne_dir/new.toml")" 'mountpoints = ["/", "/mnt/ledger"]'
+  assert_not_contains "$(cat "$ne_dir/new.toml")" '/mnt/accounts'
 
   it "that entry is the one a later cutover adds Firedancer's metrics to"
   printf '%s\n' '[tiles.metric]' '    prometheus_listen_address = "10.1.2.3"' > "$ne_dir/fd.toml"
@@ -477,13 +613,19 @@ group "clients and security model"
   it "a starter config that already has a [[hosts]] entry is not given a second"
   assert_eq "$(grep -c '^\[\[hosts\]\]' "$ne_dir/new.toml")" "1"
   assert_file_missing "$ne_dir/apt.calls"
+
+  ne_starter; printf '%s\n' '# defaults' 'ARGS="--web.listen-address=127.0.0.1:9100"' > "$ne_dir/defaults"; rm -f "$ne_dir/systemctl.calls"
+  ne_run >/dev/null
+  it "a node_exporter set up before, which still leaves out /mnt, is corrected and restarted"
+  assert_eq "$(grep '^ARGS=' "$ne_dir/defaults")" "$NE_WANT_ARGS"
+  assert_contains "$(cat "$ne_dir/systemctl.calls")" "restart prometheus-node-exporter"
   rm -rf "$ne_dir"
 
   # perch's installer runs as root: the lines that check it first, lifted from
   # the dry run and run against scratch files
   pi_dir="$(mktemp -d)"; mkdir "$pi_dir/bin"
   command -v sha256sum >/dev/null 2>&1 || { printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$pi_dir/bin/sha256sum"; chmod +x "$pi_dir/bin/sha256sum"; }
-  pi_check="$(printf '%s\n' "$out" | sed -n '/^if ! (cd "\$WORK" && grep -E .*install/,/^fi$/p')"
+  pi_check="$(printf '%s\n' "$out" | sed -n '/^ *if ! (cd "\$WORK" && grep -E .*install/,/^ *fi$/p')"
   pi_run() { ( PATH="$pi_dir/bin:$PATH"; WORK="$pi_dir"; eval "$pi_check"; echo "ran the installer" ) 2>&1; }
   printf '#!/bin/sh\necho perch installer\n' > "$pi_dir/install.sh"
   pi_sum="$(PATH="$pi_dir/bin:$PATH" sha256sum "$pi_dir/install.sh" | cut -d' ' -f1)"
@@ -538,7 +680,8 @@ group "clients and security model"
     "--hexis-signer $WORK/signer.json"
 
   it "firedancer points at cutover to start it"
-  assert_contains "$out" "reawaken.sh cutover --host 1.2.3.4"
+  assert_contains "$out" "./system.sh firedancer --host 1.2.3.4"
+  assert_not_contains "$out" "reawaken.sh cutover"
 
   it "--fd-vanilla hands a binary you built to reawaken stage, with no signer"
   out_up="$(arise "${cl_base[@]}" --client firedancer --fd-vanilla --fd-binary "$WORK/binary")"
@@ -556,6 +699,53 @@ group "clients and security model"
   assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla --fd-tag v1.2.3)" "Vanilla Firedancer has no prebuilt releases"
   assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla --fd-binary "$WORK/binary" --hexis-signer "$WORK/signer.json")" "belong to the Hexis Concorde"
   assert_contains "$(arise "${cl_base[@]}" --fd-vanilla)" "only go with --client firedancer"
+
+  it "a FireYuca tag hands the builders to reawaken stage, with no signer"
+  out_up="$(arise "${cl_base[@]}" --client firedancer --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders a.test:18200,b.test:18200 --yuca-bundle-streams 2)"
+  assert_contains "$out_up" "reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --admin-user monarch --fd-tag v26.11.3+fireyuca.1 --yuca --yuca-builders a.test:18200,b.test:18200 --yuca-bundle-streams 2"
+  assert_not_contains "$out_up" "--generate-signer"
+
+  it "--client firedancer --yuca without a tag leaves the newest release to reawaken"
+  out_up="$(arise "${cl_base[@]}" --client firedancer --yuca --yuca-builders a.test:18200)"
+  assert_contains "$out_up" "reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --admin-user monarch --yuca --yuca-builders a.test:18200"
+
+  it "FireYuca is not held to mainnet, and needs its builders"
+  out_up="$(arise --host 1.2.3.4 --vote-account "$PK" --network testnet --dry-run --no-auto-disks \
+    --ssh-key "$WORK/key" --identity "$WORK/id.json" --client firedancer --yuca --yuca-builders a.test:18200)"
+  assert_not_contains "$out_up" "requires --network mainnet"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-tag 'v26.11.3+fireyuca.1')" "--yuca needs --yuca-builders"
+
+  it "FireYuca takes no Hexis signer, no vanilla flag and no AgaveYuca release"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --yuca --yuca-builders a.test:1 --hexis-signer "$WORK/signer.json")" "not to FireYuca"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --yuca --yuca-builders a.test:1 --fd-vanilla --fd-binary "$WORK/binary")" "--yuca does not go with --fd-vanilla"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --yuca --yuca-builders a.test:1 --yuca-tag 'v4.5.0-jito+agaveyuca.1')" "are for AgaveYuca"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --yuca --yuca-builders a.test:1 --fd-tag 'v26.11.1+concorde.4')" "that is not a FireYuca release"
+
+  it "--yuca with the jito client is AgaveYuca: its binary ahead on PATH and the client's flags in validator.sh"
+  out_up="$(arise "${cl_base[@]}" --yuca --yuca-tag 'v4.5.0-jito+agaveyuca.1' --yuca-builders a.test:18200,b.test:18200 --yuca-bundle-streams 4)"
+  assert_contains "$out_up" "PATH=/home/sol/yuca:/home/sol/.local/share/solana/install/releases/active_release/bin"
+  assert_contains "$out_up" "    --yuca-builders a.test:18200,b.test:18200 \\"
+  assert_contains "$out_up" "    --yuca-bundle-streams 4 \\"
+  assert_contains "$out_up" "--block-engine-url"
+  assert_contains "$out_up" "download agave-validator-linux-amd64 of v4.5.0-jito+agaveyuca.1 from yuca-gg/agaveyuca"
+  assert_contains "$out_up" "BUILD_FROM_SOURCE=false"
+  assert_contains "$out_up" "get-yuca-config"
+
+  it "bundle streams are left to the build when not given"
+  assert_not_contains "$(arise "${cl_base[@]}" --yuca --yuca-builders a.test:18200)" "--yuca-bundle-streams"
+
+  it "AgaveYuca does not go with BAM, Hexis or plain Agave, and needs its builders"
+  assert_contains "$(arise "${cl_base[@]}" --yuca --yuca-builders a.test:1 --bam)" "--yuca does not go with --bam"
+  assert_contains "$(arise "${cl_base[@]}" --yuca --yuca-builders a.test:1 --hexis --hexis-binary "$WORK/binary")" "--yuca does not go with --hexis"
+  assert_contains "$(arise "${cl_base[@]}" --client agave --yuca --yuca-builders a.test:1)" "--yuca needs --client jito"
+  assert_contains "$(arise "${cl_base[@]}" --yuca)" "--yuca needs --yuca-builders"
+  assert_contains "$(arise "${cl_base[@]}" --yuca-builders a.test:1)" "only go with --yuca"
+  assert_contains "$(arise "${cl_base[@]}" --yuca --yuca-builders 'http://a.test:1')" "is not host:port"
+  assert_contains "$(arise "${cl_base[@]}" --yuca --yuca-builders a.test:1 --yuca-tag 'v26.11.3+fireyuca.1')" "is not an AgaveYuca release"
+  assert_contains "$(arise "${cl_base[@]}" --yuca --yuca-builders a.test:1 --yuca-tag v1 --yuca-binary "$WORK/binary")" "either --yuca-tag or --yuca-binary"
+
+  it "builders left in the environment do not stop a run that does not use Yuca"
+  assert_not_contains "$(YUCA_BUILDERS=a.test:1 arise "${cl_base[@]}")" "only go with --yuca"
 
   it "firedancer is mainnet only"
   assert_contains "$(arise --host 1.2.3.4 --vote-account "$PK" --network testnet --dry-run \
@@ -785,6 +975,17 @@ group "flash loans"
 
   it "ascend reports flash-loan state read from the host's config"
   assert_contains "$out" "Flash loans:   ON via marginfi account 93rXRLxa3nJ6WkEbsxHCPS6doffoVf4yXb8hxWaphPsw"
+
+  it "ascend says nothing about package upgrades on a host that has the needrestart rule"
+  assert_not_contains "$out" "Package upgrades can restart the validator"
+
+  { echo '*needrestart.conf*|missing'; cat "$F/host-hexis.responses"; } > "$WORK/no-nr-rule.responses"
+  out="$(STUB_RESPONSES=$WORK/no-nr-rule.responses ascend upgrade --host 1.2.3.4 \
+        --ssh-key "$WORK/key" --hexis-binary "$WORK/binary" 2>&1)"
+
+  it "ascend warns when a package upgrade could restart the validator, and gives the rule"
+  assert_contains "$out" "Package upgrades can restart the validator on sol@1.2.3.4: needrestart is installed and /etc/needrestart/conf.d/90-validator.conf is not there."
+  assert_contains "$out" "echo '\$nrconf{override_rc}{qr(^(sol|firedancer)\\.service\$)} = 0;' > /etc/needrestart/conf.d/90-validator.conf"
 fi
 
 # === releases: staging and promotion =======================================
@@ -1383,6 +1584,7 @@ if should_run "firedancer"; then
 group "lib/firedancer.sh"
   source "${ROOT}/lib/hexis.sh"
   source "${ROOT}/lib/firedancer.sh"
+  source "${ROOT}/lib/remote.sh"
 
   vsh='#!/bin/bash
 exec agave-validator \
@@ -1493,6 +1695,17 @@ exec agave-validator \
   assert_contains "$(cat "${rot_dir}/firedancer")" "/mnt/ledger/firedancer/firedancer.log {"
   assert_contains "$(cat "${rot_dir}/firedancer")" "copytruncate"
   rm -rf "$rot_dir"
+
+  nr_dir="$(mktemp -d)"
+  # shellcheck disable=SC2034  # read by the eval'd lines
+  ( NEEDRESTART_FILE="${nr_dir}/conf.d/90-validator.conf"; eval "$(render_needrestart_exclude sol)" ) >/dev/null
+
+  it "tells needrestart never to restart the validator after a package upgrade, whichever client runs"
+  assert_eq "$(grep -v '^#' "${nr_dir}/conf.d/90-validator.conf")" '$nrconf{override_rc}{qr(^(sol|firedancer)\.service$)} = 0;'
+
+  it "and covers an Agave unit that goes by another name"
+  assert_contains "$(render_needrestart_exclude agave-validator)" 'qr(^(sol|firedancer|agave-validator)\.service$)'
+  rm -rf "$nr_dir"
 
   # Run the generated seeding lines against scratch directories
   seed_dir="$(mktemp -d)"; mkdir "$seed_dir/agave" "$seed_dir/fd"
@@ -1822,6 +2035,7 @@ if should_run "reawaken"; then
 group "reawaken.sh"
   source "${ROOT}/lib/hexis.sh"
   source "${ROOT}/lib/firedancer.sh"
+  source "${ROOT}/lib/remote.sh"
   reawaken() { ( cd "$ROOT" && ./reawaken.sh "$@" ) 2>&1; }
   T="$ROOT/test/fixtures/concorde-tables.toml"
 
@@ -2147,7 +2361,7 @@ group "reawaken.sh"
 
   it "declining says nothing needs to be run after the reboot, and how to go back"
   assert_contains "$(cat "$WORK/reboot-no.out")" "nothing needs to be run afterwards"
-  assert_contains "$(cat "$WORK/reboot-no.out")" "reawaken.sh rollback --host 1.2.3.4"
+  assert_contains "$(cat "$WORK/reboot-no.out")" "Or go back to Hexis Agave: ./system.sh hexis --host 1.2.3.4"
 
   cut_run other-failure "" '*systemctl start firedancer*|@exit 1\n' "" --yes
   it "any other start failure stops there and offers no reboot"
@@ -2236,6 +2450,9 @@ group "reawaken.sh"
   assert_contains "$unit_out" "ExecStartPre=-${FD_PREFETCH_SCRIPT}"
   assert_contains "$unit_out" "Firedancer is not restarted"
 
+  it "unit says package upgrades will no longer restart the validator"
+  assert_contains "$unit_out" "[DRY RUN] write ${NEEDRESTART_FILE}: package upgrades do not restart the validator"
+
   : > "$WORK/unit.scripts"
   unit_out="$(STUB_RESPONSES=$WORK/fd-live.responses STUB_SCRIPT_LOG="$WORK/unit.scripts" SUDO_PASS=pw \
       reawaken unit --host 1.2.3.4 --ssh-key "$WORK/key")"; rc=$?
@@ -2244,6 +2461,10 @@ group "reawaken.sh"
   assert_order "$(cat "$WORK/unit.scripts")" "chown root:root ${FD_PREFETCH_SCRIPT}.new" "cat > /etc/systemd/system/firedancer.service"
   assert_order "$(cat "$WORK/unit.scripts")" "cat > /etc/systemd/system/firedancer.service" "systemctl daemon-reload"
   assert_contains "$(cat "$WORK/unit.scripts")" 'PF_TO="/mnt/ledger/firedancer/snapshots"'
+
+  it "unit keeps package upgrades from restarting Firedancer"
+  assert_contains "$(cat "$WORK/unit.scripts")" "cat > ${NEEDRESTART_FILE}"
+  assert_contains "$(cat "$WORK/unit.scripts")" '$nrconf{override_rc}{qr(^(sol|firedancer)\.service$)} = 0;'
 
   it "and never stops, starts or restarts a validator"
   assert_eq "$(grep -cE 'systemctl (stop|start|restart|try-restart|enable|disable)' "$WORK/unit.scripts")" "0"
@@ -2445,6 +2666,172 @@ group "reawaken.sh"
   assert_contains "$out" "Staging build-$(shasum -a 256 "$WORK/binary" | cut -c1-12)"
   assert_not_contains "$(cat "$WORK/up-odd.scripts")" "weird;name"
 
+  # --- FireYuca: Firedancer with the Yuca client, from a public release ---------
+  yu_args=(stage --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders 'b1.yuca.test:18200,b2.yuca.test:18200')
+  out="$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${yu_args[@]}" --dry-run)"
+
+  it "a host with no Agave client is a new install: the plan names the config, not Jito or validator.sh"
+  sed 's/^\(\*host-facts\*|\)/\1agave_client=no\\nagave_active=inactive\\n/' "$WORK/fd-jito.responses" > "$WORK/fd-only.responses"
+  only="$(STUB_RESPONSES=$WORK/fd-only.responses reawaken "${yu_args[@]}" --dry-run)"
+  assert_contains "$only" "Plan for sol@1.2.3.4 (new install of FireYuca; this becomes /home/sol/firedancer/config.toml):"
+  assert_not_contains "$only" "Jito -> FireYuca"
+  assert_not_contains "$only" "known validators in /home/sol/validator.sh"
+  assert_contains "$only" "known validators"
+
+  it "a FireYuca tag stages FireYuca, with nothing fetched from Hexis"
+  assert_contains "$out" "Plan for sol@1.2.3.4 (Jito -> FireYuca)"
+  assert_contains "$out" "Build: firedancer-linux-amd64-zen4"
+  assert_not_contains "$out" "Fetching the Concorde config tables"
+
+  it "its config has the client's table and the builders, primary first"
+  assert_contains "$out" "# Generated by reawaken.sh — FireYuca (Firedancer with the Yuca client)."
+  assert_contains "$out" "[tiles.yucacl]"
+  assert_contains "$out" 'builders = [ "b1.yuca.test:18200", "b2.yuca.test:18200" ]'
+  assert_contains "$(grep -A1 -F '[tiles.yucacl]' <<<"$out")" "enabled = true"
+
+  it "bundle_streams is left to the build unless given"
+  assert_not_contains "$out" "bundle_streams"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${yu_args[@]}" --yuca-bundle-streams 4 --dry-run)" "    bundle_streams = 4"
+
+  it "it has no arb table, no signer, and no Alpenglow key the release only warns about"
+  assert_not_contains "$out" "[arb]"
+  assert_not_contains "$out" "signer_key_path"
+  assert_not_contains "$out" "alpenglow"
+
+  it "it carries the Jito settings over, and keeps metrics on loopback"
+  assert_contains "$out" 'url = "https://ny.mainnet.block-engine.jito.wtf"'
+  assert_contains "$out" 'prometheus_listen_address = "127.0.0.1"'
+  assert_not_contains "$out" "188.40.61.182"
+
+  it "the plan names the builders and the unit says which Firedancer it is"
+  assert_contains "$out" "Yuca builders:  b1.yuca.test:18200, then b2.yuca.test:18200  (given; outbound TCP only)"
+  assert_contains "$out" "Description=FireYuca (Firedancer with the Yuca client)"
+
+  it "without a Block Engine the plan says what the builder then builds from"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${yu_args[@]}" --no-block-engine --dry-run)" "the builder builds from its own TPU only"
+
+  it "FireYuca without builders is refused, and says what the Yuca team needs"
+  out="$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.1' --dry-run)"
+  assert_contains "$out" "FireYuca needs its builders"
+  assert_contains "$out" "public IPv4          9.9.9.9"
+
+  it "the builders are also read from the environment"
+  assert_contains "$(YUCA_BUILDERS=env.yuca.test:18200 STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.1' --dry-run)" 'builders = [ "env.yuca.test:18200" ]'
+
+  it "builders that are not one or two different host:port are refused"
+  yu_bad() { reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders "$1" --dry-run; }
+  assert_contains "$(yu_bad 'https://b1.yuca.test:18200')" "is not host:port"
+  assert_contains "$(yu_bad 'b1.yuca.test')" "is not host:port"
+  assert_contains "$(yu_bad 'a:1,a:1')" "names the same builder twice"
+  assert_contains "$(yu_bad 'a:1,b:1,c:1')" "takes one or two builders"
+  assert_contains "$(yu_bad 'a:1;reboot')" "is not host:port"
+  assert_contains "$(reawaken "${yu_args[@]}" --yuca-bundle-streams 5 --dry-run)" "--yuca-bundle-streams must be 1 to 4"
+
+  it "a FireYuca tag does not go with --vanilla, --concorde or an arb signer"
+  assert_contains "$(reawaken "${yu_args[@]}" --concorde)" "does not go with --vanilla or --concorde"
+  assert_contains "$(reawaken "${yu_args[@]}" --hexis-signer "$WORK/signer.json")" "belong to the Hexis Concorde, not to FireYuca"
+  assert_contains "$(reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --yuca --fd-tag 'v26.11.1+concorde.4')" "that is not a FireYuca release"
+
+  it "--yuca with no release named takes the newest one"
+  out="$(STUB_YUCA_LATEST='v26.11.3+fireyuca.2' STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --yuca --yuca-builders a.test:18200 --dry-run)"
+  assert_contains "$out" "Newest FireYuca release: v26.11.3+fireyuca.2"
+  it "and stops when the newest cannot be read, or is not a FireYuca tag"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --yuca --yuca-builders a.test:18200 --dry-run)" "Could not read the newest release of yuca-gg/fireyuca"
+  assert_contains "$(STUB_YUCA_LATEST='v9.9.9' STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --yuca --yuca-builders a.test:18200 --dry-run)" "has an unexpected tag: v9.9.9"
+
+  it "a real FireYuca stage downloads the public release, checks it, and opens only Firedancer's own ports"
+  { printf '%s\n' '*firedancer.incoming version*|26.11.3 (2b30dca)'
+    printf '%s\n' '*firedancer mem*|  Total Memory Locked      189 GiB + 708 MiB\n  Required Gigantic Pages  183'
+    printf '%s\n' '*key-info*|/home/sol/identity.json|/home/sol/unstaked_identity.json|STANDBYpubkey1111111111111111111111111111\n/home/sol/staked_identity.json|/home/sol/staked_identity.json|STAKEDpubkey11111111111111111111111111111\n/home/sol/unstaked_identity.json|/home/sol/unstaked_identity.json|STANDBYpubkey1111111111111111111111111111'
+    cat "$WORK/fd-jito.responses"; } > "$WORK/fd-yu-stage.responses"
+  out="$(STUB_LOG="$WORK/yu-stage.log" STUB_RESPONSES=$WORK/fd-yu-stage.responses STUB_SCRIPT_LOG="$WORK/yu-stage.scripts" SUDO_PASS=pw reawaken "${yu_args[@]}" --yes; echo "rc=$?")"
+  scripts="$(cat "$WORK/yu-stage.scripts")"
+  assert_contains "$out" "rc=0"
+  assert_contains "$out" "Checksum OK: firedancer-linux-amd64-zen4"
+  assert_contains "$out" "Staging v26.11.3+fireyuca.1"
+  assert_contains "$out" "stage complete — Jito (sol.service) is still what runs on sol@1.2.3.4"
+  assert_contains "$out" "  ./system.sh fireyuca --host 1.2.3.4 --ssh-key $WORK/key"
+  assert_contains "$out" "and to go back to Jito afterwards:"
+  assert_contains "$out" "  ./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key"
+  assert_not_contains "$out" "reawaken.sh cutover"
+  assert_contains "$(cat "$WORK/yu-stage.log")" "https://github.com/yuca-gg/fireyuca/releases/download/v26.11.3%2Bfireyuca.1/firedancer-linux-amd64-zen4"
+
+  it "staged on a host with no Agave client, it does not speak of what still runs or of going back to Agave"
+  sed 's/^\(\*host-facts\*|\)/\1agave_client=no\\nagave_active=inactive\\n/' "$WORK/fd-yu-stage.responses" > "$WORK/fd-yu-only.responses"
+  only="$(STUB_LOG="$WORK/yu-only.log" STUB_RESPONSES=$WORK/fd-yu-only.responses STUB_SCRIPT_LOG="$WORK/yu-only.scripts" SUDO_PASS=pw reawaken "${yu_args[@]}" --yes; echo "rc=$?")"
+  assert_contains "$only" "rc=0"
+  assert_contains "$only" "stage complete — no validator is running on sol@1.2.3.4 yet"
+  assert_not_contains "$only" "is still what runs"
+  assert_not_contains "$only" "go back to Agave"
+  assert_not_contains "$only" "rollback --host"
+
+  it "the FireYuca release is fetched from its public page"
+  assert_contains "$(cat "$WORK/yu-stage.log")" "https://github.com/yuca-gg/fireyuca/releases/download/v26.11.3%2Bfireyuca.1/fireyuca_26.11.3%2Bfireyuca.1_checksums.txt"
+  assert_not_contains "$(cat "$WORK/yu-stage.log")" "gh "
+  assert_contains "$scripts" 'mkdir -p "releases/v26.11.3+fireyuca.1"'
+  assert_contains "$scripts" "[tiles.yucacl]"
+  assert_contains "$scripts" "ufw allow 8001/udp"
+  assert_not_contains "$scripts" "port ${FD_CONTROL_PORT}"
+  assert_not_contains "$scripts" "arb-signer.json"
+  it "and ends by saying what the Yuca team has to list"
+  assert_contains "$out" "validator identity   STAKEDpubkey11111111111111111111111111111"
+  assert_contains "$out" "standby identity     STANDBYpubkey1111111111111111111111111111"
+  assert_contains "$out" "public IPv4          9.9.9.9"
+
+  it "a release whose checksum does not match, or that has none, is not used"
+  out="$(STUB_YUCA_BAD_SUM=1 STUB_RESPONSES=$WORK/fd-yu-stage.responses STUB_SCRIPT_LOG="$WORK/yu-bad.scripts" SUDO_PASS=pw reawaken "${yu_args[@]}" --yes; echo "rc=$?")"
+  assert_contains "$out" "Checksum mismatch for firedancer-linux-amd64-zen4"
+  assert_contains "$out" "rc=1"
+  assert_not_contains "$(cat "$WORK/yu-bad.scripts" 2>/dev/null)" "firedancer.incoming"
+  out="$(STUB_YUCA_NO_CHECKSUMS=1 STUB_RESPONSES=$WORK/fd-yu-stage.responses SUDO_PASS=pw reawaken "${yu_args[@]}" --yes; echo "rc=$?")"
+  assert_contains "$out" "cannot be verified, so it is not used"
+  assert_contains "$out" "rc=1"
+
+  it "a host whose config has the Yuca table is recognised as FireYuca, and its builders are carried over"
+  YU_LIVE='agave_active=inactive\nagave_enabled=disabled\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.11.3+fireyuca.1\nfd_config=yes\nfd_arb=no\nfd_yuca=yes'
+  { printf '%s\n' '*cat /home/sol/firedancer/config.toml*|[tiles.bundle]\n    enabled = true\n    url = "https://ny.mainnet.block-engine.jito.wtf"\n    commission_bps = 1000\n[tiles.yucacl]\n    enabled = true\n    builders = [ "kept1.test:18200", "kept2.test:18200" ]\n    bundle_streams = 2'
+    fd_host "$WORK/fd-yu-live.host" "$YU_LIVE" "${KV}${JITO}"; cat "$WORK/fd-yu-live.host"; } > "$WORK/fd-yu-live.responses"
+  out="$(STUB_RESPONSES=$WORK/fd-yu-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.2' --dry-run)"
+  assert_contains "$out" 'builders = [ "kept1.test:18200", "kept2.test:18200" ]'
+  assert_contains "$out" "    bundle_streams = 2"
+  assert_contains "$out" "(carried over from /home/sol/firedancer/config.toml; outbound TCP only)"
+  assert_contains "$out" "Plan for sol@1.2.3.4 (Firedancer v26.11.3+fireyuca.1 -> v26.11.3+fireyuca.2;"
+  out="$(STUB_RESPONSES=$WORK/fd-yu-live.responses reawaken status --host 1.2.3.4 --ssh-key "$WORK/key")"
+  assert_contains "$out" "has the Yuca client's table: this host has FireYuca"
+  assert_contains "$out" "(FireYuca)"
+
+  it "upgrade --yuca there takes the newest release"
+  out="$(STUB_YUCA_LATEST='v26.11.4+fireyuca.1' STUB_RESPONSES=$WORK/fd-yu-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --yuca --dry-run)"
+  assert_contains "$out" "(Firedancer v26.11.3+fireyuca.1 -> v26.11.4+fireyuca.1;"
+
+  it "a FireYuca tag on a Concorde host is the move to FireYuca: Hexis loses its way in, the signer stays"
+  fd_host "$WORK/fd-cc-yu.responses" 'agave_active=inactive\nagave_enabled=disabled\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.11.1+concorde.4\nfd_config=yes\nfd_arb=yes\nfd_yuca=no\nfd_signer=yes' "${KV}${JITO}"
+  out="$(STUB_RESPONSES=$WORK/fd-cc-yu.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders a.test:18200,b.test:18200 --dry-run)"
+  assert_contains "$out" "this moves the host to FireYuca (Firedancer with the Yuca client)"
+  assert_contains "$out" "Plan for sol@1.2.3.4 (Firedancer with the Hexis Concorde v26.11.1+concorde.4 -> FireYuca (Firedancer with the Yuca client) v26.11.3+fireyuca.1;"
+  assert_contains "$out" "Firewall:       the rules letting Hexis reach Control ${FD_CONTROL_PORT} and metrics ${FD_METRICS_PORT} are removed"
+  assert_contains "$out" "Arb signer:     /home/sol/firedancer/arb-signer.json is left where it is, unused"
+  assert_contains "$out" "[tiles.yucacl]"
+  assert_not_contains "$out" "[arb]"
+
+  it "a Hexis release on a FireYuca host is the move to the Concorde"
+  out="$(STUB_RESPONSES=$WORK/fd-yu-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.1+concorde.4' --concorde-tables "$T" --hexis-signer "$WORK/signer.json" --dry-run)"
+  assert_contains "$out" "is FireYuca (Firedancer with the Yuca client)'s: this moves the host to Firedancer with the Hexis Concorde"
+  assert_not_contains "$out" "[tiles.yucacl]"
+
+  it "--vanilla on a FireYuca host is the move to vanilla Firedancer, without the client's table"
+  out="$(STUB_RESPONSES=$WORK/fd-yu-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --vanilla --fd-binary "$WORK/binary" --dry-run)"
+  assert_contains "$out" "this moves the host to vanilla Firedancer"
+  assert_not_contains "$out" "[tiles.yucacl]"
+  assert_contains "$out" "alpenglow = true"
+
+  it "an AgaveYuca host hands its builders to FireYuca"
+  fd_host "$WORK/fd-ay.responses" "" "${KV}${JITO}    --yuca-builders ay1.test:18200,ay2.test:18200 ${L}    --yuca-bundle-streams 3 ${L}"
+  out="$(STUB_RESPONSES=$WORK/fd-ay.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --fd-tag 'v26.11.3+fireyuca.1' --dry-run)"
+  assert_contains "$out" "Plan for sol@1.2.3.4 (AgaveYuca -> FireYuca)"
+  assert_contains "$out" 'builders = [ "ay1.test:18200", "ay2.test:18200" ]'
+  assert_contains "$out" "    bundle_streams = 3"
+
   # --- between the two Firedancers, on a host that runs one --------------------
   sw=(upgrade --host 1.2.3.4 --ssh-key "$WORK/key")
   CC_LIVE='agave_active=inactive\nagave_enabled=disabled\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.10.8+concorde.4\nfd_config=yes\nfd_arb=yes\nfd_signer=yes'
@@ -2578,6 +2965,7 @@ if should_run "system"; then
 group "system.sh"
   source "${ROOT}/lib/hexis.sh"
   source "${ROOT}/lib/firedancer.sh"
+  PK=7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2
   T="$ROOT/test/fixtures/concorde-tables.toml"
   # st_host <file> <system-facts, \n separated> <validator.sh body lines>
   st_host() {
@@ -2639,10 +3027,194 @@ group "system.sh"
   it "--print never asks"
   assert_not_contains "$(ask_sys "$WORK/st-hexis.responses" --print <<<"1")" "What do you want to do?"
   it "a goal that does not apply is not offered"
-  assert_not_contains "$out" "./system.sh agave"
+  assert_contains "$out" "agave       needs the settings this host was set up with"
   it "a unit name that is not the default is carried in the offered command"
   assert_contains "$(STUB_RESPONSES=$WORK/st-hexis.responses system "${st[@]}" --agave-service validator)" \
     "./system.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --agave-service validator"
+
+  # --- the Yuca goals ---------------------------------------------------------
+  st_host "$WORK/st-jito.responses" 'agave_active=active\nfd_enabled=disabled\nfd_release=\nfd_config=no' "$S_JITO"
+  out="$(STUB_YUCA_LATEST='v26.11.3+fireyuca.1' STUB_RESPONSES=$WORK/st-jito.responses system "${st[@]}" --print)"
+  it "a Jito host is offered FireYuca, staged from the newest public release"
+  assert_contains "$out" "fireyuca    Move to FireYuca, step 1 of 2: put v26.11.3+fireyuca.1 on the host. Nothing is stopped or started"
+  assert_contains "$out" "runs: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --yuca --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders <host:port>[,<host:port>]"
+  it "the report names the newest Yuca releases it could read"
+  assert_contains "$out" "FireYuca v26.11.3+fireyuca.1"
+
+  it "the fireyuca goal with nobody to ask says how to pass the builders"
+  out="$(STUB_RESPONSES=$WORK/st-jito.responses system fireyuca "${st[@]}"; echo "rc=$?")"
+  assert_contains "$out" "needs the builders the Yuca team gave you: pass them after '--':  -- --yuca-builders"
+  assert_contains "$out" "rc=1"
+  it "given after '--', they go to reawaken stage, which takes the newest release itself when none could be read"
+  out="$(STUB_RESPONSES=$WORK/st-jito.responses system fireyuca "${st[@]}" --print -- --yuca-builders a.test:18200)"
+  assert_contains "$out" "Would run: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --yuca --yuca-builders a.test:18200"
+  it "--tag holds it to one release, and has to be a FireYuca one"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system fireyuca "${st[@]}" --tag 'v26.11.3+fireyuca.1' --print -- --yuca-builders a.test:18200)" \
+    "--yuca --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders a.test:18200"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system fireyuca "${st[@]}" --tag 'v26.11.1+concorde.4' --print)" "is not a FireYuca release"
+
+  YU_FD='agave_active=inactive\nfd_active=active\nfd_enabled=enabled\nfd_release=v26.11.3+fireyuca.1\nfd_config=yes\nfd_arb=no\nfd_yuca=yes\nfd_yuca_builders=k1.test:18200,k2.test:18200\njag_snap=down\nperch_local=no'
+  st_host "$WORK/st-fy.responses" "$YU_FD" "$S_JITO"
+  out="$(STUB_YUCA_LATEST='v26.11.4+fireyuca.1' STUB_RESPONSES=$WORK/st-fy.responses system "${st[@]}" --print)"
+  it "a FireYuca host is reported as that, not as vanilla Firedancer"
+  assert_contains "$out" "Runs:            FireYuca (Firedancer with the Yuca client)"
+  it "and is offered the newer FireYuca release"
+  assert_contains "$out" "upgrade     Upgrade FireYuca, v26.11.3+fireyuca.1 -> v26.11.4+fireyuca.1. Restarts it"
+  assert_contains "$out" "runs: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --fd-tag 'v26.11.4+fireyuca.1'"
+  it "the fireyuca goal there has nothing to do"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fy.responses system fireyuca "${st[@]}")" "already runs FireYuca"
+  it "on the newest release, upgrade has nothing to do either"
+  assert_contains "$(STUB_YUCA_LATEST='v26.11.3+fireyuca.1' STUB_RESPONSES=$WORK/st-fy.responses system upgrade "${st[@]}")" "already on v26.11.3+fireyuca.1"
+  it "a FireYuca host is offered the Concorde and vanilla Firedancer in one restart"
+  assert_contains "$out" "firedancer  Switch from FireYuca to the Hexis Concorde, v26.2.0+concorde.1. Restarts Firedancer"
+  assert_contains "$out" "vanilla     Switch from FireYuca to vanilla Firedancer, from a build of yours. Restarts Firedancer"
+
+  st_host "$WORK/st-cc.responses" 'agave_active=inactive\nfd_active=active\nfd_enabled=enabled\nfd_release=v26.11.1+concorde.4\nfd_config=yes\nfd_arb=yes\nfd_yuca=no\nfd_signer=yes\njag_snap=down\nperch_local=no' "$S_JITO"
+  out="$(STUB_YUCA_LATEST='v26.11.3+fireyuca.1' STUB_RESPONSES=$WORK/st-cc.responses system fireyuca "${st[@]}" --print -- --yuca-builders a.test:18200,b.test:18200)"
+  it "a Concorde host moves to FireYuca in one restart"
+  assert_contains "$out" "fireyuca: Switch from the Hexis Concorde to FireYuca, v26.11.3+fireyuca.1. Restarts Firedancer"
+  assert_contains "$out" "Would run: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --yuca --fd-tag 'v26.11.3+fireyuca.1' --yuca-builders a.test:18200\\,b.test:18200"
+
+  # AgaveYuca is arise.sh's: the host's recorded flags, with the Yuca client added
+  YU_REC='# recorded 2026-12-10 09:00 CST\n--vote-account 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2\n--network mainnet\n--commission-bps 1000\n--client jito\n--client-version v4.5.0-jito\n--jito-region frankfurt'
+  { printf '%s\n' "*.arise-flags*|${YU_REC}\\n--bam"; st_host "$WORK/st-rec.host" 'agave_active=active\nfd_enabled=disabled\nfd_release=\nfd_config=no' "$S_JITO"; cat "$WORK/st-rec.host"; } > "$WORK/st-rec.responses"
+  out="$(STUB_YUCA_LATEST='v4.5.0-jito+agaveyuca.1' STUB_RESPONSES=$WORK/st-rec.responses system agaveyuca "${st[@]}" --print -- --yuca-builders a.test:18200)"
+  it "a Jito host moves to AgaveYuca with the flags arise.sh recorded, the release added, and BAM and the Jito version taken out"
+  assert_contains "$out" "agaveyuca: Move from Jito to AgaveYuca v4.5.0-jito+agaveyuca.1: arise.sh installs the release, rewrites validator.sh and restarts at a safe window"
+  assert_contains "$out" "--commission-bps 1000 --jito-region frankfurt --client jito --yuca --yuca-tag 'v4.5.0-jito+agaveyuca.1' --restart --identity <staked_identity.json> --yuca-builders a.test:18200"
+  assert_not_contains "$out" "--bam"
+  assert_not_contains "$out" "--client-version"
+  it "without builders it says they are still needed"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-rec.responses system agaveyuca "${st[@]}" --print)" "--yuca-builders <host:port>[,<host:port>]"
+
+  S_YUCA="${S_JITO}    --yuca-builders y1.test:18200,y2.test:18200 ${SL}"
+  { printf '%s\n' "*.arise-flags*|${YU_REC}\\n--yuca\\n--yuca-tag v4.5.0-jito+agaveyuca.1\\n--yuca-builders y1.test:18200,y2.test:18200"
+    st_host "$WORK/st-ay.host" 'agave_active=active\nfd_enabled=disabled\nfd_release=\nfd_config=no\nyuca_release=v4.5.0-jito+agaveyuca.1' "$S_YUCA"; cat "$WORK/st-ay.host"; } > "$WORK/st-ay.responses"
+  out="$(STUB_YUCA_LATEST='v4.5.0-jito+agaveyuca.2' STUB_RESPONSES=$WORK/st-ay.responses system "${st[@]}" --print)"
+  it "an AgaveYuca host is reported by its release"
+  assert_contains "$out" "Runs:            AgaveYuca v4.5.0-jito+agaveyuca.1, sol.service active"
+  it "and is offered the newer release, with the builders it already names"
+  assert_contains "$out" "upgrade     Upgrade AgaveYuca, v4.5.0-jito+agaveyuca.1 -> v4.5.0-jito+agaveyuca.2: arise.sh installs the release and restarts onto it at a safe window"
+  assert_contains "$out" "--client jito --yuca --yuca-tag 'v4.5.0-jito+agaveyuca.2' --yuca-builders y1.test:18200,y2.test:18200 --restart"
+  it "going back to plain Jito leaves every Yuca flag out"
+  jito_cmd="$(grep -A2 '^    jito ' <<<"$out" | grep 'runs:')"
+  assert_contains "$jito_cmd" "--client jito"
+  assert_not_contains "$jito_cmd" "yuca"
+  it "FireYuca staged from it is given the builders validator.sh names"
+  assert_contains "$out" "runs: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --yuca --yuca-builders y1.test:18200,y2.test:18200"
+  it "the Hexis client is not offered over AgaveYuca's validator.sh"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-ay.responses system hexis "${st[@]}")" "move it to Jito first"
+  it "the agaveyuca goal there has nothing to do"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-ay.responses system agaveyuca "${st[@]}")" "already runs AgaveYuca"
+
+  it "a new server is set up as FireYuca or AgaveYuca by arise.sh, with what follows '--'"
+  out="$(STUB_SSH_FAIL='Permission denied (publickey).' system fireyuca "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account VoTe111 --yuca-builders a.test:18200)"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client firedancer --yuca --identity $WORK/id.json --vote-account VoTe111 --yuca-builders a.test:18200"
+  out="$(STUB_SSH_FAIL='Permission denied (publickey).' system agaveyuca "${st[@]}" --tag 'v4.5.0-jito+agaveyuca.1' --print -- --identity "$WORK/id.json" --vote-account VoTe111 --yuca-builders a.test:18200)"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client jito --yuca --yuca-tag v4.5.0-jito+agaveyuca.1 --identity"
+  assert_contains "$(STUB_SSH_FAIL='Permission denied (publickey).' system fireyuca "${st[@]}")" "./system.sh fireyuca --host 1.2.3.4"
+
+  # --- a new server, at a terminal: what it needs is asked for ---------------
+  # new_sys <answers, one per line> <system.sh arguments...>: a server nothing logs in to as sol yet
+  new_sys() { local answers="$1"; shift; printf '%b' "$answers" | HEXIS_ASSUME_TTY=1 STUB_SSH_FAIL='Permission denied (publickey).' system "$@" 2>&1; }
+  NEW_PK=7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2
+
+  out="$(new_sys "3\n$WORK/id.json\n$NEW_PK\n\n1000\nb1.yuca.test:18200\n\nn\n" "${st[@]}")"
+  it "with no goal, a new server is offered the clients it can be set up with"
+  assert_contains "$out" "Set it up from here? Which client should it run?"
+  assert_contains "$out" "3) fireyuca"
+  it "the answers become the command, which is shown so it can be run again without the questions"
+  assert_contains "$out" "./system.sh fireyuca --host 1.2.3.4 --ssh-key $WORK/key -- --identity $WORK/id.json --vote-account $NEW_PK --network mainnet --commission-bps 1000 --yuca-builders b1.yuca.test:18200 --root-user root"
+  it "Enter takes the default: mainnet, and root as the login the provider gave"
+  assert_contains "$out" "--network mainnet"
+  assert_contains "$out" "--root-user root"
+  it "nothing runs without a yes"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "Running:"
+
+  # --- a new server that does not know the key yet --------------------------
+  # pw_sys <answers> <system.sh arguments...>: root takes a password there
+  pw_sys() { local answers="$1"; shift; printf '%b' "$answers" | HEXIS_ASSUME_TTY=1 STUB_SSH_FAIL='root@1.2.3.4: Permission denied (publickey,password).' STUB_SSH_KEY_FILE="$WORK/added-key" STUB_LOG="$WORK/pw.log" system "$@" 2>&1; }
+  new_args=(-- --identity "$WORK/id.json" --vote-account "$NEW_PK" --network testnet)
+  ssh-keygen -q -t ed25519 -N '' -f "$WORK/newkey" </dev/null
+  nk=(--host 1.2.3.4 --ssh-key "$WORK/newkey")
+
+  it "a server that takes a password is offered the key, and a no changes nothing"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(pw_sys "n\n" jito "${nk[@]}" "${new_args[@]}")"
+  assert_contains "$out" "does not accept $WORK/newkey, but it takes a password"
+  assert_contains "$out" "Nothing was changed"
+  assert_not_contains "$out" "Running: ./arise.sh"
+  assert_not_contains "$(cat "$WORK/pw.log")" "PubkeyAuthentication=no"
+
+  it "a yes adds the public key with one password login, then sets the server up"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" --dry-run || true)"
+  assert_not_contains "$out" "takes a password"
+  out="$(pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" || true)"
+  assert_eq "$(cat "$WORK/added-key")" "$(awk '{print $1" "$2}' "$WORK/newkey.pub")"
+  assert_contains "$(grep -c 'PubkeyAuthentication=no' "$WORK/pw.log")" "1"
+  assert_contains "$(grep 'PubkeyAuthentication=no' "$WORK/pw.log")" "NumberOfPasswordPrompts=1"
+  assert_contains "$(grep 'PubkeyAuthentication=no' "$WORK/pw.log")" "root@1.2.3.4"
+  assert_contains "$out" "now accepts $WORK/newkey"
+  assert_contains "$out" "Running: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/newkey --client jito"
+
+  it "the key goes to the login named with --root-user"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" --root-user ubuntu || true)"
+  assert_contains "$(grep 'PubkeyAuthentication=no' "$WORK/pw.log")" "ubuntu@1.2.3.4"
+
+  it "a refused password stops there, with nothing run"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(STUB_SSH_PASSWORD=wrong pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" || true)"
+  assert_contains "$out" "The key was not added"
+  assert_not_contains "$out" "Running: ./arise.sh"
+
+  it "a server that takes no password is not offered it, and --print never is"
+  out="$(new_sys "" jito "${nk[@]}" "${new_args[@]}" || true)"
+  assert_contains "$out" "the server takes no passwords"
+  assert_not_contains "$out" "Add this key"
+  rm -f "$WORK/added-key"
+  out="$(pw_sys "y\n" jito "${nk[@]}" --print "${new_args[@]}")"
+  assert_contains "$out" "Would run: ./arise.sh"
+  assert_not_contains "$out" "Add this key"
+
+  it "a yes runs arise.sh with them"
+  out="$(new_sys "$WORK/id.json\n$NEW_PK\ntestnet\nubuntu\ny\n" agave "${st[@]}" -- --dry-run || true)"
+  assert_contains "$out" "Running: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client agave --dry-run --identity $WORK/id.json --vote-account $NEW_PK --network testnet --root-user ubuntu"
+
+  it "plain Agave is not asked for a Jito commission, and no client is on testnet"
+  assert_not_contains "$out" "--commission-bps"
+  out="$(new_sys "$WORK/id.json\n$NEW_PK\ntestnet\n\nn\n" jito "${st[@]}")"
+  assert_not_contains "$out" "--commission-bps"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- --identity $WORK/id.json --vote-account $NEW_PK --network testnet --root-user root"
+
+  it "what was given after '--' is not asked for again"
+  out="$(new_sys "$WORK/id.json\n$NEW_PK\n\nn\n" jito "${st[@]}" -- --network mainnet --commission-bps 500 --root-user root)"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- --network mainnet --commission-bps 500 --root-user root --identity $WORK/id.json --vote-account $NEW_PK"
+
+  it "an answer that does not fit is asked for again"
+  out="$(new_sys "$WORK/no-such-file\n$WORK/id.json\nnot-a-key\n$NEW_PK\nmoon\nmainnet\n20000\n700\n\nn\n" jito "${st[@]}")"
+  assert_contains "$out" "No such file: $WORK/no-such-file"
+  assert_contains "$out" "A base58 public key, 32 to 44 characters"
+  assert_contains "$out" "mainnet or testnet"
+  assert_contains "$out" "A number from 0 to 10000"
+  assert_contains "$out" "--vote-account $NEW_PK --network mainnet --commission-bps 700"
+
+  it "an empty answer where there is no default stops, with nothing changed"
+  out="$(new_sys "$WORK/id.json\n\n" jito "${st[@]}")"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "The same, without the questions"
+
+  it "choosing no client changes nothing"
+  out="$(new_sys "q\n" "${st[@]}")"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "A new server needs a few things"
+
+  it "with nobody to ask, the command to complete is shown instead, as before"
+  out="$(STUB_SSH_FAIL='Permission denied (publickey).' system jito "${st[@]}" 2>&1 || true)"
+  assert_contains "$out" "Setting up a new server needs your staked identity and vote account after '--':"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- \\"
 
   # What system.sh does after the script it handed over to returns. The scripts
   # behind the goals are stood in for by ones that say what they were given and
@@ -2817,7 +3389,7 @@ $WORK/signer.json")"
 
   it "and every command printed for it carries that user"
   assert_contains "$out" "./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --admin-user ubuntu"
-  assert_contains "$out" "./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --admin-user ubuntu"
+  assert_contains "$out" "./system.sh agave --host 1.2.3.4 --ssh-key $WORK/key --admin-user ubuntu -- --identity"
 
   it "the goal that is run carries it too"
   assert_contains "$(STUB_RESPONSES=$WORK/adm-ubuntu.responses system firedancer "${st[@]}" --print)" "--admin-user ubuntu"
@@ -2903,32 +3475,83 @@ $WORK/signer.json")"
   assert_contains "$out" "runs: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --vanilla --fd-binary <path>"
 
   it "where arise.sh recorded nothing and validator.sh names no vote account or cluster, plain Agave is a command to complete"
-  assert_contains "$out" "agave       by arise.sh, whose flags for this host could not be worked out. Complete this and run it yourself:"
-  assert_contains "$out" "./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --identity <staked_identity.json> --vote-account <pubkey> --network <net> --client agave --client-version <tag> --restart"
+  assert_contains "$out" "agave       needs the settings this host was set up with, which could not be worked out. Complete this:"
+  assert_contains "$out" "./system.sh agave --host 1.2.3.4 --ssh-key $WORK/key -- --identity <staked_identity.json> --vote-account <pubkey> --network <mainnet|testnet>"
   it "and so is a newer Jito"
-  assert_contains "$out" "./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --identity <staked_identity.json> --vote-account <pubkey> --network <net> --client jito --client-version <tag> --restart"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- --identity <staked_identity.json> --vote-account <pubkey> --network <mainnet|testnet>"
+  it "the command to complete is system.sh's, never another script's"
+  assert_not_contains "$out" "./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --identity <staked"
   it "without --print those are one line, not commands"
   out="$(STUB_RESPONSES=$WORK/st-jito.responses system "${st[@]}")"
-  assert_contains "$out" "upgrade, agave: through arise.sh, whose flags for this host could not be worked out (--print shows the command)"
+  assert_contains "$out" "upgrade, agave, agaveyuca: need the settings this host was set up with, which could not be worked out (--print shows the command)"
   assert_not_contains "$out" "./arise.sh"
 
   it "and such a goal is not run from here: the command is given, and it fails"
   out="$(STUB_RESPONSES=$WORK/st-jito.responses system upgrade "${st[@]}"; echo "rc=$?")"
-  assert_contains "$out" "It has recorded no flags on sol@1.2.3.4, and they could not be worked out"
-  assert_contains "$out" "--client jito --client-version <tag> --restart"
+  assert_contains "$out" "None are recorded there, and they"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- --identity <staked_identity.json> --vote-account <pubkey> --network <mainnet|testnet>"
   assert_contains "$out" "rc=1"
-  it "--tag fills the version in"
-  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system agave "${st[@]}" --tag v4.4.1 || true)" "--client agave --client-version v4.4.1 --restart"
+  it "--tag is carried in the command to complete"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system agave "${st[@]}" --tag v4.4.1 || true)" "./system.sh agave --host 1.2.3.4 --ssh-key $WORK/key --tag v4.4.1 -- --identity"
+
+  it "given the settings after '--', the goal is run from here"
+  out="$(STUB_RESPONSES=$WORK/st-jito.responses system agave "${st[@]}" --tag v4.4.1 --print -- --vote-account "$PK" --network mainnet)"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client agave --client-version v4.4.1 --restart --identity <staked_identity.json> --vote-account $PK --network mainnet"
+
+  it "at a terminal, they are asked for"
+  out="$(printf '%s\n' "$PK" mainnet "$WORK/id.json" n | HEXIS_ASSUME_TTY=1 STUB_RESPONSES=$WORK/st-jito.responses system agave "${st[@]}" --tag v4.4.1 2>&1 || true)"
+  assert_not_contains "$out" "Give them after '--'"
+  assert_contains "$out" "  ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client agave --client-version v4.4.1 --restart --vote-account $PK --network mainnet --identity $WORK/id.json"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "Running:"
+
+  it "an answer that is not a public key is asked for again, and no answer changes nothing"
+  out="$(printf '%s\n' "not-a-key" "" | HEXIS_ASSUME_TTY=1 STUB_RESPONSES=$WORK/st-jito.responses system agave "${st[@]}" --tag v4.4.1 2>&1 || true)"
+  assert_contains "$out" "A base58 public key, 32 to 44 characters"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "./arise.sh"
 
   it "a non-default admin user is passed on to the script that is run"
   assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system hexis "${st[@]}" --admin-user ops --print)" \
     "./ascend.sh migrate --host 1.2.3.4 --ssh-key $WORK/key --admin-user ops --hexis-tag"
 
   printf '%s\n' '*echo ok*|ok' > "$WORK/st-fresh.responses"
-  it "a host with no validator is pointed at arise.sh, which is not run from here"
+  it "a host with no validator is shown how to set it up from here"
   out="$(STUB_RESPONSES=$WORK/st-fresh.responses system "${st[@]}" --print)"
   assert_contains "$out" "no validator is set up"
-  assert_contains "$out" "./arise.sh --host 1.2.3.4"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- \\"
+
+  it "there, a client goal with the keys after '--' runs arise.sh for that client"
+  out="$(STUB_RESPONSES=$WORK/st-fresh.responses system jito "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account "$PK" --network mainnet --jito-region frankfurt --bam)"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client jito --identity $WORK/id.json --vote-account $PK --network mainnet --jito-region frankfurt --bam"
+
+  it "--tag becomes the client's version there"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fresh.responses system agave "${st[@]}" --tag v4.4.1 --print -- --identity "$WORK/id.json" --vote-account "$PK")" \
+    "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client agave --client-version v4.4.1 --identity"
+
+  it "and it does run it: arise.sh's own dry run comes back with the BAM node in validator.sh"
+  out="$(STUB_RESPONSES=$WORK/st-fresh.responses system jito "${st[@]}" -- --identity "$WORK/id.json" --vote-account "$PK" --network mainnet \
+        --commission-bps 0 --jito-region frankfurt --bam --no-auto-disks --no-xdp --dry-run; echo "rc=$?")"
+  assert_contains "$out" "    --bam-url http://fra.mainnet.bam.jito.wtf \\"
+  assert_contains "$out" "rc=0"
+
+  # A setup that stopped part-way: validator.sh is there, arise.sh recorded nothing, nothing runs
+  st_host "$WORK/st-half.responses" 'agave_active=inactive\nfd_active=inactive' "$S_JITO"
+  it "a setup arise.sh did not finish is carried on with, given the keys again"
+  out="$(STUB_RESPONSES=$WORK/st-half.responses system jito "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account "$PK" --bam)"
+  assert_contains "$out" "arise.sh never finished there"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client jito --identity $WORK/id.json --vote-account $PK --bam"
+
+  st_host "$WORK/st-half-up.responses" 'agave_active=active\nfd_active=inactive' "$S_JITO"
+  it "but not on a host whose validator is running, whatever comes after '--'"
+  out="$(STUB_RESPONSES=$WORK/st-half-up.responses system jito "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account "$PK" || true)"
+  assert_not_contains "$out" "arise.sh never finished there"
+  assert_not_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client jito --identity"
+
+  it "a client goal without the keys is not run, and says what is missing"
+  out="$(STUB_RESPONSES=$WORK/st-fresh.responses system jito "${st[@]}"; echo "rc=$?")"
+  assert_contains "$out" "needs your staked identity and vote account after '--'"
+  assert_contains "$out" "rc=1"
 
   : > "$WORK/st-down.responses"
   it "a host that cannot be reached says so, and a goal fails there"
@@ -3139,7 +3762,7 @@ y")"
   sed 's|--ledger /mnt/ledger|--ledger /data/ledger|' "$WORK/mv-guess-noxdp.responses" > "$WORK/mv-guess-ledger.responses"
   it "a ledger where arise.sh would not put it is not handed to arise.sh"
   out="$(STUB_RESPONSES=$WORK/mv-guess-ledger.responses system agave "${st[@]}" || true)"
-  assert_contains "$out" "they could not be worked out"
+  assert_contains "$out" "could not be worked out from validator.sh"
   assert_not_contains "$out" "Running:"
 
   it "the jito goal has nothing to do on a Jito host"
@@ -3315,6 +3938,7 @@ group "client switch (arise.sh on a live host)"
     : > "$WORK/$name.scripts"; : > "$WORK/$name.ssh"
     out="$(STUB_RESPONSES="$WORK/$name.responses" STUB_SCRIPT_RESPONSES="$WORK/$name.script-responses" \
            STUB_SCRIPT_LOG="$WORK/$name.scripts" STUB_LOG="$WORK/$name.ssh" SUDO_PASS=pw \
+           START_POLL_SECONDS=0 START_SETTLE_SECONDS=0 REBOOT_POLL_SECONDS=0 \
            arise "${sw_base[@]}" "$@" </dev/null; echo "rc=$?")"
   }
   # The validator.sh that was written, from the recorded files
@@ -3332,10 +3956,95 @@ group "client switch (arise.sh on a live host)"
   it "sol.service is enabled"
   assert_contains "$(cat "$WORK/fresh.scripts")" "HOLD_SOL=false"
 
+  it "the build uses the flags that replaced --validator-only where the release has them"
+  assert_contains "$(cat "$WORK/fresh.scripts")" "if grep -q -- '--no-build-dev-bins' scripts/cargo-install-all.sh; then"
+  assert_contains "$(cat "$WORK/fresh.scripts")" 'scripts/cargo-install-all.sh --no-build-dev-bins --no-build-deprecated-bins "$TARGET"'
+  assert_contains "$(cat "$WORK/fresh.scripts")" 'scripts/cargo-install-all.sh --validator-only "$TARGET"'
+
+  it "a real AgaveYuca install downloads the public release, checks it, and links it in"
+  sw_run yuca-new "inactive inactive not-found none" "BUILD|NONE|" \
+    '*agave-validator.incoming --version*|agave-validator 4.5.0 (src:cd525e9; feat:1, client:AgaveYuca)\n*solana-keygen pubkey /home/sol/staked*|7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2\n*test -x /home/sol/yuca/agave-validator*|@fail' \
+    --yuca --yuca-tag 'v4.5.0-jito+agaveyuca.1' --yuca-builders a.test:18200,b.test:18200
+  assert_contains "$out" "rc=0"
+  assert_contains "$out" "Checksum OK: agave-validator-linux-amd64"
+  assert_contains "$out" "AgaveYuca validator: v4.5.0-jito+agaveyuca.1 (4.5.0)"
+  assert_contains "$(cat "$WORK/yuca-new.ssh")" "https://github.com/yuca-gg/agaveyuca/releases/download/v4.5.0-jito%2Bagaveyuca.1/agaveyuca_4.5.0-jito%2Bagaveyuca.1_checksums.txt"
+  assert_contains "$(cat "$WORK/yuca-new.scripts")" "YUCA_RELEASE=v4.5.0-jito+agaveyuca.1"
+  assert_contains "$(sw_vsh yuca-new)" "PATH=/home/sol/yuca:"
+  assert_contains "$(sw_vsh yuca-new)" "--yuca-builders a.test:18200,b.test:18200"
+  assert_not_contains "$(sw_vsh yuca-new)" "--bam-url"
+  assert_not_contains "$(cat "$WORK/yuca-new.scripts")" "cargo-install-all.sh --"
+  it "it says what the Yuca team has to list"
+  assert_contains "$out" "validator identity   7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2"
+  assert_contains "$out" "public IPv4          1.2.3.4"
+  it "the builders are recorded with the host's flags, the binary's path is not"
+  assert_contains "$(cat "$WORK/yuca-new.scripts")" "--yuca-builders a.test:18200,b.test:18200"
+
+  it "a binary that does not say it is AgaveYuca is not installed"
+  sw_run yuca-wrong "inactive inactive not-found none" "BUILD|NONE|" \
+    '*agave-validator.incoming --version*|agave-validator 4.5.0 (src:abc; feat:1, client:JitoLabs)' \
+    --yuca --yuca-binary "$WORK/binary" --yuca-builders a.test:18200
+  assert_contains "$out" "does not say it is AgaveYuca"
+  assert_contains "$out" "rc=1"
+
+  it "with no release named, the newest is taken"
+  STUB_YUCA_LATEST='v4.5.0-jito+agaveyuca.2' sw_run yuca-latest "inactive inactive not-found none" "BUILD|NONE|" \
+    '*agave-validator.incoming --version*|agave-validator 4.5.0 (src:cd525e9; feat:1, client:AgaveYuca)\n*test -x /home/sol/yuca/agave-validator*|@fail' \
+    --yuca --yuca-builders a.test:18200
+  assert_contains "$out" "Newest AgaveYuca release: v4.5.0-jito+agaveyuca.2"
+  assert_contains "$out" "rc=0"
+
+  it "a host that already runs AgaveYuca is recognised as that"
+  sw_run yuca-live "active inactive not-found yuca /home/sol/yuca/releases/v4.5.0-jito+agaveyuca.1/agave-validator" "BUILD|NONE|" "" \
+    --yuca --yuca-builders a.test:18200
+  assert_contains "$out" "This host runs AgaveYuca (Jito with the Yuca client) today"
+
   it "nothing is restarted on a new server, even with --restart"
   sw_run fresh-r "inactive inactive not-found none" "BUILD|NONE|" "" --client-version v4.4.1-jito --restart
   assert_contains "$out" "no validator was running on this host"
   assert_not_contains "$(cat "$WORK/fresh-r.ssh")" " exit "
+
+  it "a new server is left stopped, and told to start through the service"
+  sw_run fresh-n "inactive inactive not-found none" "BUILD|NONE|" "" --client-version v4.4.1-jito
+  assert_contains "$out" "sudo systemctl start sol"
+  assert_contains "$out" "only the service has the capabilities the validator needs"
+  assert_not_contains "$(cat "$WORK/fresh-n.scripts")" "systemctl start sol"
+
+  it "a new server that needs a reboot is told to reboot instead of start"
+  sw_run fresh-rb "inactive inactive not-found none" "BUILD|NONE|" '*reboot-required*|yes' --client-version v4.4.1-jito
+  assert_contains "$out" "sudo reboot"
+  assert_not_contains "$out" "sudo systemctl start sol"
+  assert_not_contains "$(cat "$WORK/fresh-rb.scripts")" "systemctl reboot"
+
+  it "--start starts the service and waits for it to stay up"
+  sw_run fresh-s "inactive inactive not-found none" "BUILD|NONE|" '*systemctl is-active sol*|active' --client-version v4.4.1-jito --start
+  assert_contains "$(cat "$WORK/fresh-s.scripts")" "systemctl start sol"
+  assert_not_contains "$(cat "$WORK/fresh-s.scripts")" "systemctl reboot"
+  assert_contains "$out" "The validator is running"
+  assert_contains "$out" "rc=0"
+
+  it "--start fails the run when the service does not come up"
+  sw_run fresh-sf "inactive inactive not-found none" "BUILD|NONE|" '*systemctl is-active sol*|failed' --client-version v4.4.1-jito --start
+  assert_contains "$out" "sol.service is not running"
+  assert_contains "$out" "rc=1"
+
+  it "--start reboots a server that needs it, and the service comes up with it"
+  sw_run fresh-sr "inactive inactive not-found none" "BUILD|NONE|" \
+    '*reboot-required*|yes\n*boot_id*|@count\n*systemctl is-active sol*|active' --client-version v4.4.1-jito --start
+  assert_contains "$(cat "$WORK/fresh-sr.scripts")" "nohup sh -c 'sleep 2; systemctl reboot'"
+  assert_not_contains "$(cat "$WORK/fresh-sr.scripts")" "systemctl start sol"
+  assert_contains "$out" "The server is back up"
+  assert_contains "$out" "The validator is running"
+  assert_contains "$out" "rc=0"
+
+  it "--start does not touch a validator that is already running"
+  sw_run j2a-s "active inactive not-found jito $EXE" "BUILD|v4.4.1-jito|$JITO_REPO" "" --client agave --client-version v4.4.1 --start
+  assert_contains "$out" "The validator that is running was not touched"
+  assert_not_contains "$(cat "$WORK/j2a-s.scripts")" "systemctl start sol"
+  assert_not_contains "$(cat "$WORK/j2a-s.scripts")" "systemctl reboot"
+
+  it "--start is not written to the flags kept on the host"
+  assert_not_contains "$(cat "$WORK/fresh-s.scripts")" "--start"
 
   # --- Jito -> Agave, no restart ---
   sw_run j2a "active inactive not-found jito $EXE" "BUILD|v4.4.1-jito|$JITO_REPO" "" --client agave --client-version v4.4.1
@@ -3443,7 +4152,9 @@ group "client switch (arise.sh on a live host)"
   assert_contains "$(cat "$WORK/fd2j.scripts")" "HOLD_SOL=true"
 
   it "the switch itself is reawaken.sh rollback"
-  assert_contains "$out" "reawaken.sh rollback --host 1.2.3.4 --ssh-key $WORK/key --admin-user monarch"
+  assert_contains "$out" "Switch to it with:"
+  assert_contains "$out" "  ./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key"
+  assert_not_contains "$out" "reawaken.sh rollback --host"
   assert_contains "$out" "rc=0"
 
   it "Firedancer staged but not enabled does not hold sol.service back"
@@ -3456,7 +4167,7 @@ group "client switch (arise.sh on a live host)"
   sw_run fd2j-r "inactive active enabled jito" "BUILD|NONE|" "$(sed 's/\\/\\\\/g' "$WORK/fd-live-sw.facts")" --client-version v4.4.1-jito --restart
 
   it "--restart on a Firedancer host hands over to reawaken.sh rollback"
-  assert_contains "$out" "handing over to reawaken.sh rollback"
+  assert_contains "$out" "--restart: going on to the switch"
   assert_contains "$out" "This stops Firedancer on sol@1.2.3.4"
 
   it "and nothing is stopped without the operator's yes"
@@ -3476,7 +4187,7 @@ group "client switch (arise.sh on a live host)"
 
   it "nor is its unit, and it stays enabled until the cutover"
   assert_contains "$(cat "$WORK/a2fd.scripts")" "KEEP_RUNNING_SETUP=true"
-  assert_contains "$out" "Staging Firedancer with reawaken.sh"
+  assert_contains "$out" "Staging Firedancer (this starts nothing)"
 
   it "reawaken.sh stages from the Jito validator.sh that was left in place"
   assert_contains "$out" "Plan for sol@1.2.3.4 (Jito -> Firedancer with the Concorde)"
@@ -3564,7 +4275,17 @@ SEL
   assert_not_contains "$out" "FAKE"
   it "the third goes back to the client behind Firedancer, under that client's name"
   assert_contains "$(ssys '\e[B\e[B\r')" "FAKE reawaken.sh rollback --host 1.2.3.4"
-  out="$(ssys '\e[B\e[B\e[B\r')"
+  out="$(ssys '\e[B\e[B\e[B\ra.test:18200,b.test:18200\r')"
+  it "the fourth is the move to FireYuca, which asks for the builders the Yuca team gave"
+  assert_contains "$out" "Builders, primary first, as host:port[,host:port]"
+  it "and hands them on with the move"
+  assert_contains "$out" "FAKE reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --yuca --yuca-builders a.test:18200,b.test:18200"
+  out="$(ssys '\e[B\e[B\e[B\rhttp://a.test\r\r')"
+  it "builders that are not host:port are asked for again, and Enter then leaves the host as it is"
+  assert_contains "$out" "each as host:port, with no http:// in front"
+  assert_contains "$out" "Nothing was changed."
+  assert_not_contains "$out" "FAKE"
+  out="$(ssys '\e[B\e[B\e[B\e[B\r')"
   it "the last line leaves the host as it is"
   assert_contains "$out" "Nothing was changed."
   assert_not_contains "$out" "FAKE"
@@ -3692,8 +4413,8 @@ Host key verification failed.')
   out=$(STUB_SSH_FAIL='ssh: connect to host 1.2.3.4 port 22: Connection refused' system --host 1.2.3.4 --ssh-key "$WORK/key")
   it "system.sh says why a host cannot be reached"
   assert_contains "$out" "Why: 1.2.3.4 answers, but nothing accepts SSH on port 22"
-  it "and still points a new server at arise.sh"
-  assert_contains "$out" "./arise.sh --host 1.2.3.4"
+  it "and still says how a new server is set up"
+  assert_contains "$out" "./system.sh jito --host 1.2.3.4 --ssh-key $WORK/key -- \\"
 
   for script in ascend reawaken; do
     mode=upgrade; extra=(--hexis-binary "$WORK/binary")
@@ -3889,7 +4610,7 @@ STUB
   it "--print adds the note about --tag"
   assert_contains "$out" "add --tag <tag> to hold it to one"
   it "with nothing recorded, the arise.sh command still carries the vote account from validator.sh"
-  assert_contains "$out" "--identity <staked_identity.json> --vote-account $HC_VOTE --network <net> --client "
+  assert_contains "$out" "--identity <staked_identity.json> --vote-account $HC_VOTE --network <mainnet|testnet>"
 
   hl_host 'rpc=up\nbehind=0' '\nagave_version=agave-validator $(reboot) 4.4.1' > "$WORK/hl-badver.responses"
   out=$(STUB_RESPONSES="$WORK/hl-badver.responses" system "${hl[@]}")
@@ -3907,7 +4628,7 @@ STUB
   hl_host 'rpc=up\nbehind=0' '' | sed "s|    --vote-account $HC_VOTE |    --vote-account /home/sol/vote.json |" > "$WORK/hl-novote.responses"
   out=$(STUB_RESPONSES="$WORK/hl-novote.responses" system "${hl[@]}" --print)
   it "a vote account that could not be read stays a placeholder"
-  assert_contains "$out" "--vote-account <pubkey> --network <net>"
+  assert_contains "$out" "--vote-account <pubkey> --network <mainnet|testnet>"
   # Colour: for a terminal only, and never a change to what is said
   ESC=$'\033'
   strip_colour() { sed -E "s/${ESC}\[[0-9;]*m//g"; }
@@ -4024,9 +4745,9 @@ group "recorded arise.sh flags"
 
   out=$(STUB_RESPONSES="$WORK/flags-none.responses" system --host 1.2.3.4 --ssh-key "$WORK/key" --print)
   it "system.sh keeps the placeholders for a host with nothing recorded"
-  assert_contains "$out" "--vote-account <pubkey> --network <net>"
-  it "and says that the next arise.sh run records them"
-  assert_contains "$out" "It records them on the host from that run on"
+  assert_contains "$out" "--vote-account <pubkey> --network <mainnet|testnet>"
+  it "and says that they are recorded from that run on"
+  assert_contains "$out" "They are recorded on the host from that run on"
 fi
 
 if should_run "hostkey"; then
@@ -4122,6 +4843,315 @@ group "host key pinning"
   out=$(KNOWN_HOSTS_FILE="$WORK/kh1" arise --host 1.2.3.4 --ssh-key "$WORK/key" --identity "$WORK/id.json" \
     --vote-account 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2 --network testnet --dry-run)
   assert_not_contains "$out" "is not in known_hosts"
+fi
+
+# ---------------------------------------------------------------------------
+# exchange.sh — move the staked identity between two running hosts
+# ---------------------------------------------------------------------------
+if should_run "exchange"; then
+  echo "exchange.sh"
+  exchange() { ( cd "$ROOT" && ./exchange.sh "$@" ) 2>&1; }
+  X_STAKED=7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2
+  X_U1=GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ
+  X_U2=DE1bawNcRJB9rVm3buyMVfr8mBEoyyu73NBovf2oXJsJ
+  X_VOTE=CakcnaRDHka2gXyfbEd2d3xsvkJkqsLw2akB3zsN1D2S
+  X_BIN=/home/sol/rel/bin/agave-validator
+  X_FD=/home/sol/firedancer/firedancer
+  # x_facts <key=value>... — one host's answers to the probe
+  x_facts() {
+    local kv out=""
+    for kv in "$@"; do out+="FACT|${kv%%=*}|${kv#*=}\\n"; done
+    printf '%s' "${out}PROBE_DONE"
+  }
+  X_FROM_AGAVE=(agave_active=active fd_active=inactive "vote_account=$X_VOTE" ledger=/mnt/ledger rpc_port=8899
+    "agave_bin=$X_BIN" keygen=yes "staked=$X_STAKED" "unstaked=$X_U1" identity_link=staked_identity.json
+    "identity_now=$X_STAKED" health=ok "vote_history_agave=/mnt/ledger/vote_history-$X_STAKED.bin")
+  X_FROM_FD=(agave_active=inactive fd_active=active "vote_account=$X_VOTE" ledger=/mnt/ledger rpc_port=8899
+    "fd_bin=$X_FD" fd_config=/home/sol/firedancer/config.toml fd_wait=yes "fd_vote_account=$X_VOTE" "fd_identity_now=$X_STAKED" fd_base=/mnt/ledger/firedancer keygen=yes "staked=$X_STAKED" "unstaked=$X_U1"
+    "vote_history_fd=/mnt/ledger/firedancer/vote_history-$X_STAKED.bin")
+  X_TO=(agave_active=active fd_active=inactive "vote_account=$X_VOTE" ledger=/mnt/ledger rpc_port=8899
+    "agave_bin=$X_BIN" keygen=yes "staked=$X_STAKED" "unstaked=$X_U2" identity_link=unstaked_identity.json
+    "identity_now=$X_U2" health=ok)
+  X_TO_FD=(agave_active=inactive fd_active=active "vote_account=$X_VOTE" ledger=/mnt/ledger rpc_port=8899
+    "fd_bin=$X_FD" fd_config=/home/sol/firedancer/config.toml fd_wait=yes "fd_vote_account=$X_VOTE" "fd_identity_now=$X_U2" fd_caught_up=1
+    fd_base=/mnt/ledger/firedancer solana=/home/sol/rel/bin/solana keygen=yes "staked=$X_STAKED" "unstaked=$X_U2")
+  # x_run <name> <from facts> <to facts> <ssh answers, \n separated> <exchange.sh arguments...>
+  x_run() {
+    local name="$1" from="$2" to="$3" answers="$4"; shift 4
+    {
+      printf '%s\n' "*exchange probe: from*|$from"
+      printf '%s\n' "*exchange probe: to*|$to"
+    } > "$WORK/$name.script-responses"
+    { [[ -n "$answers" ]] && printf '%b\n' "$answers"; printf '%s\n' "*sol@1.1.1.1*cat /mnt/ledger*vote_history*|VOTEHISTORY"; } > "$WORK/$name.responses"
+    : > "$WORK/$name.scripts"; : > "$WORK/$name.ssh"
+    out="$(STUB_RESPONSES="$WORK/$name.responses" STUB_SCRIPT_RESPONSES="$WORK/$name.script-responses" \
+           STUB_SCRIPT_LOG="$WORK/$name.scripts" STUB_LOG="$WORK/$name.ssh" SUDO_PASS=pw \
+           exchange --from 1.1.1.1 --to 2.2.2.2 --ssh-key "$WORK/key" "$@" </dev/null; echo "rc=$?")"
+  }
+
+  it "exchange.sh --help exits 0 and prints usage"
+  assert_contains "$(exchange --help; echo "rc=$?")" "rc=0"
+  assert_contains "$(exchange --help)" "Usage:"
+  it "system.sh exchange hands everything to exchange.sh"
+  assert_contains "$(system exchange --help)" "Usage: $ROOT/exchange.sh --from <host> --to <host>"
+  assert_contains "$(system exchange --to 2.2.2.2)" "--from is required"
+  assert_contains "$(system --help)" "exchange     Move the staked identity"
+  it "--from and --to are required"
+  assert_contains "$(exchange --to 2.2.2.2)" "--from is required"
+  assert_contains "$(exchange --from 1.1.1.1)" "--to is required"
+  it "the same host twice is refused"
+  assert_contains "$(exchange --from 1.1.1.1 --to 1.1.1.1 --ssh-key "$WORK/key")" "are the same host"
+
+  # --- Agave to Agave ---
+  x_run a2a "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" "*sol@2.2.2.2*contact-info*|Identity: $X_STAKED" --yes
+
+  it "Agave to Agave: the move goes through"
+  assert_contains "$out" "$X_STAKED now runs on 2.2.2.2"
+  assert_contains "$out" "rc=0"
+
+  it "the window is waited for on the host that holds the identity"
+  assert_contains "$(grep 'wait-for-restart-window' "$WORK/a2a.ssh")" "sol@1.1.1.1 $X_BIN --ledger /mnt/ledger wait-for-restart-window --min-idle-time 2 --max-delinquent-stake 5 --skip-new-snapshot-check"
+
+  it "the old host lets go before the new one takes, with the vote history in between"
+  order="$(grep -v 'bash -s$' "$WORK/a2a.ssh" | sed -n -e 's/.*wait-for-restart-window.*/window/p' -e 's/.*sol@1.1.1.1.*set-identity.*unstaked.*/drop/p' \
+    -e 's/.*sol@1.1.1.1 ln -sfn unstaked.*/link-old/p' -e 's/.*sol@1.1.1.1 cat .*vote_history.*/read-history/p' \
+    -e 's/.*sol@2.2.2.2 cat > .*vote_history.*/write-history/p' -e 's/.*sol@2.2.2.2.*set-identity.*staked_identity.*/take/p' \
+    -e 's/.*sol@2.2.2.2 ln -sfn staked.*/link-new/p' | tr '\n' ' ')"
+  # The two ends of the copy start together, so either may be logged first
+  order="${order/write-history read-history/read-history write-history}"
+  assert_eq "$order" "window drop link-old read-history write-history take link-new "
+
+  it "the vote history lands under the ledger of the new host, whole or not at all"
+  assert_contains "$(cat "$WORK/a2a.ssh")" "cat > /mnt/ledger/vote_history-$X_STAKED.bin.exchange && test -s /mnt/ledger/vote_history-$X_STAKED.bin.exchange && mv /mnt/ledger/vote_history-$X_STAKED.bin.exchange /mnt/ledger/vote_history-$X_STAKED.bin"
+  assert_contains "$(cat "$WORK/a2a.scripts")" "VOTEHISTORY"
+
+  it "the new host is asked to require the vote history"
+  assert_not_contains "$(cat "$WORK/a2a.ssh")" "--do-not-require-vote-history"
+
+  it "neither host is given a way in to the other"
+  assert_not_contains "$(cat "$WORK/a2a.ssh")" "scp"
+  assert_not_contains "$(cat "$WORK/a2a.ssh")" "authorized_keys"
+  assert_not_contains "$(cat "$WORK/a2a.ssh")" "ForwardAgent=yes"
+  assert_contains "$(head -1 "$WORK/a2a.ssh")" "-o ForwardAgent=no -o ClearAllForwardings=yes"
+
+  # --- Firedancer to Agave ---
+  x_run f2a "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO[@]}")" "*sol@2.2.2.2*contact-info*|Identity: $X_STAKED" --yes
+
+  it "Firedancer to Agave: the move goes through"
+  assert_contains "$out" "$X_STAKED now runs on 2.2.2.2"
+  assert_contains "$out" "rc=0"
+
+  it "the standby watches the leader schedule for the staked identity"
+  assert_contains "$(grep 'wait-for-restart-window' "$WORK/f2a.ssh")" "sol@2.2.2.2 $X_BIN --ledger /mnt/ledger wait-for-restart-window --identity $X_STAKED --min-idle-time 2"
+
+  it "Firedancer drops the identity as the validator user, with its config named"
+  assert_contains "$(cat "$WORK/f2a.ssh")" "sol@1.1.1.1 $X_FD set-identity /home/sol/unstaked_identity.json --config /home/sol/firedancer/config.toml"
+  assert_not_contains "$(cat "$WORK/f2a.ssh")" "sudo"
+
+  it "the vote history is the file Firedancer set aside when it let go, when that is the newer one"
+  X_VH=/mnt/ledger/firedancer/vote_history-$X_STAKED.bin
+  assert_contains "$(cat "$WORK/f2a.ssh")" "sol@1.1.1.1 if [ -s $X_VH.bak ] && { [ ! -e $X_VH ] || [ $X_VH.bak -nt $X_VH ]; }; then cat $X_VH.bak; else cat $X_VH; fi"
+
+  it "a Firedancer host that does not run the staked identity has nothing to give"
+  x_run f-not "$(x_facts "fd_identity_now=$X_U1" "${X_FROM_FD[@]}")" "$(x_facts "${X_TO[@]}")" "" --yes
+  assert_contains "$out" "is not running the staked identity"
+  assert_not_contains "$(cat "$WORK/f-not.ssh")" "set-identity"
+
+  it "Firedancer taking the identity back is handed the history it set aside"
+  x_run f-back "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO[@]}")" \
+    "*sol@2.2.2.2*set-identity*|@fail\n*sol@2.2.2.2*contact-info*|Identity: $X_U2" --yes
+  assert_contains "$(cat "$WORK/f-back.ssh")" "then $X_FD set-identity /home/sol/staked_identity.json --vote-history-file $X_VH.bak --config /home/sol/firedancer/config.toml; else"
+  assert_contains "$out" "runs the staked identity again"
+
+  # --- Agave to Firedancer: the way back ---
+  x_run a2f "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO_FD[@]}")" "*sol@2.2.2.2*get-identity*|Log at somewhere\\\\n$X_STAKED" --yes
+
+  it "Agave to Firedancer: the move goes through"
+  assert_contains "$out" "$X_STAKED now runs on 2.2.2.2"
+  assert_contains "$out" "rc=0"
+
+  it "the vote history lands in Firedancer's directory"
+  assert_contains "$(cat "$WORK/a2f.ssh")" "sol@2.2.2.2 cat > $X_VH.exchange && test -s $X_VH.exchange && mv $X_VH.exchange $X_VH"
+
+  it "Firedancer takes the identity with that file and its config named, after Agave let go"
+  assert_contains "$(cat "$WORK/a2f.ssh")" "sol@2.2.2.2 $X_FD set-identity /home/sol/staked_identity.json --vote-history-file $X_VH --config /home/sol/firedancer/config.toml"
+  assert_order "$(cat "$WORK/a2f.ssh")" "sol@1.1.1.1 $X_BIN --ledger /mnt/ledger set-identity /home/sol/unstaked_identity.json" "sol@2.2.2.2 $X_FD set-identity"
+
+  it "Firedancer is asked which identity it runs with get-identity"
+  assert_contains "$(cat "$WORK/a2f.ssh")" "sol@2.2.2.2 $X_FD get-identity --config /home/sol/firedancer/config.toml"
+
+  it "without the vote history, the slots are asked of the Agave host and Firedancer is given no file"
+  x_run a2f-novh "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO_FD[@]}")" \
+    "*sol@2.2.2.2*get-identity*|$X_STAKED\n*slot --commitment*|500" --yes --no-vote-history
+  assert_contains "$(cat "$WORK/a2f-novh.ssh")" "sol@1.1.1.1 /home/sol/rel/bin/solana -u http://127.0.0.1:8899 slot --commitment finalized"
+  assert_contains "$(cat "$WORK/a2f-novh.ssh")" "sol@2.2.2.2 $X_FD set-identity /home/sol/staked_identity.json --config /home/sol/firedancer/config.toml"
+  assert_not_contains "$(cat "$WORK/a2f-novh.ssh")" "--vote-history-file"
+  assert_contains "$out" "rc=0"
+
+  # --- Firedancer to Firedancer ---
+  x_run f2f "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" "*sol@2.2.2.2*get-identity*|$X_STAKED" --yes
+
+  it "Firedancer to Firedancer: the move goes through"
+  assert_contains "$out" "$X_STAKED now runs on 2.2.2.2"
+  assert_contains "$out" "rc=0"
+
+  it "the window is found by the Firedancer that holds the identity, with its own wait"
+  assert_contains "$(cat "$WORK/f2f.ssh")" "monarch@1.1.1.1 sudo -k -S -p '' $X_FD wait --min-idle-seconds 120 --max-delinquent-stake 5 --skip-snapshot-check --config /home/sol/firedancer/config.toml"
+  assert_not_contains "$(cat "$WORK/f2f.ssh")" "sol@1.1.1.1 $X_FD wait"
+
+  it "that wait is the only thing run as root"
+  assert_eq "$(grep 'sudo' "$WORK/f2f.ssh" | grep -vc ' true$')" "1"
+  assert_not_contains "$(cat "$WORK/f2f.ssh")" "wait-for-restart-window"
+
+  it "the old one lets go, its history is passed along, and the new one takes with it"
+  order="$(grep -v 'bash -s$' "$WORK/f2f.ssh" | sed -n -e 's/.*monarch@1.1.1.1 .* wait --min-idle.*/window/p' -e 's/.*sol@1.1.1.1.*set-identity.*unstaked.*/drop/p' \
+    -e 's/.*sol@1.1.1.1 ln -sfn unstaked.*/link-old/p' -e 's/.*sol@1.1.1.1 if .*cat .*vote_history.*/read-history/p' \
+    -e 's/.*sol@2.2.2.2 cat > .*vote_history.*/write-history/p' -e 's/.*sol@2.2.2.2.*set-identity.*staked_identity.*/take/p' \
+    -e 's/.*sol@2.2.2.2 ln -sfn staked.*/link-new/p' | tr '\n' ' ')"
+  order="${order/write-history read-history/read-history write-history}"
+  assert_eq "$order" "window drop link-old read-history write-history take link-new "
+  assert_contains "$(cat "$WORK/f2f.ssh")" "sol@2.2.2.2 $X_FD set-identity /home/sol/staked_identity.json --vote-history-file $X_VH --config /home/sol/firedancer/config.toml"
+
+  it "the admin user on the old host can be named"
+  x_run f2f-admin "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" "*sol@2.2.2.2*get-identity*|$X_STAKED" --yes --admin-user ops
+  assert_contains "$(cat "$WORK/f2f-admin.ssh")" "ops@1.1.1.1 sudo -k -S -p '' $X_FD wait --min-idle-seconds 120"
+
+  it "an admin user that cannot log in stops it before anything changes"
+  x_run f2f-noadmin "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" "*monarch@1.1.1.1 true*|@fail" --yes
+  assert_contains "$out" "Cannot log in as monarch@1.1.1.1"
+  assert_not_contains "$(cat "$WORK/f2f-noadmin.ssh")" "set-identity"
+
+  it "no window on the Firedancer that holds the identity changes nothing"
+  x_run f2f-nowin "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" "*monarch@1.1.1.1*wait --min-idle*|@fail" --yes
+  assert_contains "$out" "No window was found"
+  assert_not_contains "$(cat "$WORK/f2f-nowin.ssh")" "set-identity"
+
+  it "a new Firedancer that refuses the identity gives it back to the old one"
+  x_run f2f-back "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" \
+    "*sol@2.2.2.2*set-identity*|@fail\n*sol@2.2.2.2*get-identity*|$X_U2" --yes
+  assert_contains "$(cat "$WORK/f2f-back.ssh")" "then $X_FD set-identity /home/sol/staked_identity.json --vote-history-file $X_VH.bak --config /home/sol/firedancer/config.toml; else"
+  assert_contains "$out" "runs the staked identity again"
+
+  it "without the vote history, finality is asked of the RPC given, from the new host"
+  x_run f2f-novh "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" \
+    "*sol@2.2.2.2*get-identity*|$X_STAKED\n*slot --commitment*|500" --yes --no-vote-history --rpc-url https://rpc.example.test/?api-key=abc
+  assert_contains "$(cat "$WORK/f2f-novh.ssh")" "sol@2.2.2.2 /home/sol/rel/bin/solana -u 'https://rpc.example.test/?api-key=abc' slot --commitment finalized"
+  assert_contains "$(cat "$WORK/f2f-novh.ssh")" "sol@2.2.2.2 $X_FD set-identity /home/sol/staked_identity.json --config /home/sol/firedancer/config.toml"
+  assert_not_contains "$(cat "$WORK/f2f-novh.ssh")" "--vote-history-file"
+  assert_contains "$out" "rc=0"
+
+  it "a dry run between two Firedancer hosts prints the three commands and changes nothing"
+  x_run f2f-dry "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" "" --dry-run
+  assert_contains "$out" "on monarch@1.1.1.1, as root:  $X_FD wait --min-idle-seconds 120"
+  assert_contains "$out" "on sol@1.1.1.1:  $X_FD set-identity /home/sol/unstaked_identity.json --config /home/sol/firedancer/config.toml"
+  assert_contains "$out" "on sol@2.2.2.2:  $X_FD set-identity /home/sol/staked_identity.json --vote-history-file $X_VH --config /home/sol/firedancer/config.toml"
+  assert_eq "$(grep -vc 'bash -s$' "$WORK/f2f-dry.ssh")" "0"
+
+  # --- without the vote history ---
+  x_run novh "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO[@]}")" \
+    "*sol@2.2.2.2*contact-info*|Identity: $X_STAKED\n*slot --commitment*|500" --yes --no-vote-history
+
+  it "--no-vote-history waits for finality and copies nothing"
+  assert_contains "$out" "slot 500 is finalized"
+  assert_not_contains "$(cat "$WORK/novh.ssh")" "cat "
+  assert_contains "$(cat "$WORK/novh.ssh")" "set-identity --do-not-require-vote-history /home/sol/staked_identity.json"
+  assert_order "$(cat "$WORK/novh.ssh")" "slot --commitment finalized" "set-identity --do-not-require-vote-history"
+  assert_contains "$out" "rc=0"
+
+  # --- the new host refuses ---
+  x_run refuse "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" \
+    "*sol@2.2.2.2*set-identity*|@fail\n*sol@2.2.2.2*contact-info*|Identity: $X_U2" --yes
+
+  it "when the new host refuses, the old host is given the identity back"
+  assert_contains "$out" "refused the identity"
+  assert_contains "$(cat "$WORK/refuse.ssh")" "sol@1.1.1.1 $X_BIN --ledger /mnt/ledger set-identity /home/sol/staked_identity.json"
+  assert_contains "$(cat "$WORK/refuse.ssh")" "sol@1.1.1.1 ln -sfn staked_identity.json /home/sol/identity.json"
+  assert_contains "$out" "runs the staked identity again"
+  assert_contains "$out" "rc=1"
+
+  it "the identity is not given back when the new host turns out to run it"
+  x_run half "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" \
+    "*sol@2.2.2.2*set-identity*|@fail\n*sol@2.2.2.2*contact-info*|Identity: $X_STAKED" --yes
+  assert_not_contains "$(cat "$WORK/half.ssh")" "sol@1.1.1.1 $X_BIN --ledger /mnt/ledger set-identity /home/sol/staked_identity.json"
+  assert_contains "$out" "is running the staked identity all the same"
+  assert_contains "$out" "rc=1"
+
+  it "nor when the new host cannot be asked"
+  x_run blind "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" "*sol@2.2.2.2*set-identity*|@fail" --yes
+  assert_not_contains "$(cat "$WORK/blind.ssh")" "sol@1.1.1.1 $X_BIN --ledger /mnt/ledger set-identity /home/sol/staked_identity.json"
+  assert_contains "$out" "was NOT given back"
+  assert_contains "$out" "rc=1"
+
+  it "when no window is found, nothing changes"
+  x_run nowin "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" "*wait-for-restart-window*|@fail" --yes
+  assert_contains "$out" "No window was found"
+  assert_not_contains "$(cat "$WORK/nowin.ssh")" "set-identity"
+
+  it "when the old host does not let go, the new one is not touched"
+  x_run nodrop "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" "*sol@1.1.1.1*set-identity*|@fail" --yes
+  assert_contains "$out" "did not switch identity"
+  assert_not_contains "$(cat "$WORK/nodrop.ssh")" "sol@2.2.2.2 $X_BIN --ledger /mnt/ledger set-identity"
+
+  # --- checks ---
+  # x_refused <name> <what to expect> <from facts> <to facts> — refused before anything runs
+  x_refused() {
+    it "$1"
+    local why="$2" xf="$3" xt="$4"; shift 4
+    x_run chk "$xf" "$xt" "" --yes "$@"
+    assert_contains "$out" "$why"
+    assert_contains "$out" "rc=1"
+    assert_not_contains "$(cat "$WORK/chk.ssh")" "set-identity"
+    assert_not_contains "$(cat "$WORK/chk.ssh")" "wait-for-restart-window"
+    assert_not_contains "$(cat "$WORK/chk.ssh")" " wait --min-idle"
+  }
+  x_refused "a standby that is not running is refused" "No validator is running on sol@2.2.2.2" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts agave_active=inactive "${X_TO[@]}")"
+  x_refused "a standby that has not caught up is refused" "does not report itself healthy and caught up" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts health=behind "${X_TO[@]}")"
+  x_refused "a standby with another staked key is refused" "is not the identity sol@1.1.1.1 holds" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "staked=$X_VOTE" "${X_TO[@]}")"
+  x_refused "a standby that already runs the staked identity is refused" "is already running the staked identity" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "identity_now=$X_STAKED" "${X_TO[@]}")"
+  x_refused "two hosts with the same unstaked identity are refused" "Both hosts have the same unstaked identity" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "identity_now=$X_U1" "${X_TO[@]}")"
+  x_refused "a standby still starting, whose identity cannot be read, is refused" "Could not read the identity sol@2.2.2.2 is running" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts identity_now= "${X_TO[@]}")"
+  x_refused "between two Firedancer hosts, one too old to find a window is refused" "has no 'wait' command" \
+    "$(x_facts fd_wait=no "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")"
+  x_refused "between two Firedancer hosts, --no-vote-history without an RPC to ask is refused" "needs --rpc-url" \
+    "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" --no-vote-history
+  x_refused "an --rpc-url that is not a URL is refused" "--rpc-url is not a valid http(s) URL" \
+    "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" --rpc-url "http://x'; reboot"
+  x_refused "Firedancer hosts that vote for different accounts are refused" "vote for different accounts" \
+    "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "fd_vote_account=$X_U1" "${X_TO_FD[@]}")"
+  x_refused "a Firedancer standby that has not caught up is refused" "does not report itself healthy and caught up" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts fd_caught_up=0 "${X_TO_FD[@]}")"
+  x_refused "different vote accounts are refused" "vote for different accounts" \
+    "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "vote_account=$X_U1" "${X_TO[@]}")"
+  x_refused "a host that does not run the staked identity has nothing to give" "is not running the staked identity" \
+    "$(x_facts "identity_now=$X_U1" "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")"
+  x_refused "a host with no validator running has nothing to give" "No validator is running on sol@1.1.1.1" \
+    "$(x_facts agave_active=inactive "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")"
+  x_refused "a missing vote history file is refused, and the way around it named" "Pass --no-vote-history" \
+    "$(x_facts vote_history_agave= "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")"
+
+  it "a host that cannot be reached is reported, and nothing runs"
+  out="$(STUB_SSH_FAIL="ssh: connect to host 1.1.1.1 port 22: Connection refused" STUB_LOG="$WORK/down.ssh" \
+    exchange --from 1.1.1.1 --to 2.2.2.2 --ssh-key "$WORK/key" --yes </dev/null; echo "rc=$?")"
+  assert_contains "$out" "Cannot read sol@1.1.1.1"
+  assert_contains "$out" "rc=1"
+
+  it "a dry run reads both hosts, prints the commands, and changes nothing"
+  x_run dry "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO[@]}")" "" --dry-run
+  assert_contains "$out" "on sol@1.1.1.1:  $X_FD set-identity /home/sol/unstaked_identity.json --config /home/sol/firedancer/config.toml"
+  assert_contains "$out" "on sol@2.2.2.2:  $X_BIN --ledger /mnt/ledger set-identity /home/sol/staked_identity.json"
+  assert_eq "$(grep -vc 'bash -s$' "$WORK/dry.ssh")" "0"
+  assert_contains "$out" "rc=0"
+
+  it "without --yes, anything but yes changes nothing"
+  x_run noyes "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" ""
+  assert_contains "$out" "Not confirmed"
+  assert_not_contains "$(cat "$WORK/noyes.ssh")" "set-identity"
 fi
 
 # ---------------------------------------------------------------------------

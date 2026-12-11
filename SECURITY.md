@@ -19,7 +19,7 @@ normal issues.
 
 ## What the scripts guarantee
 
-The README's "Security model" section is the full list. In short:
+[docs/security-model.md](docs/security-model.md) is the full list. In short:
 
 - The validator user has no sudo and is not in the `docker` group. Root work goes through
   a separate admin user.

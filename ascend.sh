@@ -450,6 +450,13 @@ if [[ "$(probe "echo ok")" != *ok* ]]; then
   exit 1
 fi
 
+# An upgrade here often needs no root, so the rule is not written for it: say
+# how instead. See render_needrestart_exclude.
+if [[ "$(probe "$(needrestart_missing_cmd)")" == *missing* ]]; then
+  log_warn "Package upgrades can restart the validator on ${SOL_HOST}: needrestart is installed and ${NEEDRESTART_FILE} is not there."
+  log_warn "As root on the host:  mkdir -p $(dirname "$NEEDRESTART_FILE") && echo '\$nrconf{override_rc}{qr(^(sol|firedancer)\\.service\$)} = 0;' > ${NEEDRESTART_FILE}"
+fi
+
 VALIDATOR_SH_EXISTS=$(probe "test -f ${VALIDATOR_SH} && echo yes || echo no")
 if [[ "$VALIDATOR_SH_EXISTS" != "yes" ]]; then
   log_error "No validator startup script at ${VALIDATOR_SH} — pass --validator-script"
@@ -474,7 +481,7 @@ PATCH_APPLIED=false
 
 if [[ "$MODE" != "migrate" && "$HEXIS_INSTALLED" != "yes" ]]; then
   log_error "No Hexis binary at ${HEXIS_DIR}/agave-validator — this host has not been migrated yet"
-  log_error "Run: $0 migrate --host ${SSH_HOST} --ssh-key ${SSH_KEY} --hexis-tag <tag>"
+  log_error "Run: $(system_cmd hexis)"
   exit 1
 fi
 if [[ "$MODE" == "migrate" ]]; then
@@ -486,7 +493,8 @@ if [[ "$MODE" == "migrate" ]]; then
 fi
 if [[ "$MODE" == "migrate" && "$ALREADY_PATCHED" == "yes" ]]; then
   log_info "${VALIDATOR_SH} already carries --arb-config — this host is migrated already"
-  log_info "Use '$0 upgrade' for a version bump. Continuing will only refresh the binary and config."
+  log_info "For a version bump the goal is upgrade: $(system_cmd upgrade)"
+  log_info "Continuing will only refresh the binary and config."
   confirm "Continue anyway?" || exit 0
 fi
 
@@ -1013,7 +1021,7 @@ log_info "============================================"
 
 if [[ "$HAS_METRICS" == "0" ]]; then
   log_warn "${VALIDATOR_SH} exports no SOLANA_METRICS_CONFIG — this validator publishes no cluster"
-  log_warn "  metrics, which the SFDP requires. Re-run with --fix-metrics to add it."
+  log_warn "  metrics, which the SFDP requires. Run the same command again with '-- --fix-metrics' to add it."
 fi
 
 FL_ACCOUNT="$HEXIS_MARGINFI_ACCOUNT"
@@ -1027,7 +1035,7 @@ else
   else
     log_info "  Install hexis-setup (--hexis-setup-binary), then run 'hexis-setup marginfi create'"
   fi
-  log_info "  Then re-run migrate with --hexis-marginfi-account <PUBKEY> and restart"
+  log_info "  Then run the same command again with '-- --hexis-marginfi-account <PUBKEY>' and restart"
 fi
 log_info ""
 if ! $RESTART; then

@@ -1,7 +1,8 @@
 # Firedancer
 
 `reawaken.sh` moves a validator onto Firedancer, upgrades it there, and takes it back to
-Agave. It handles two builds:
+Agave. It handles three builds; the third, **FireYuca** (Firedancer with the Yuca leader
+client, a public release), has its own page: [yuca.md](yuca.md). The other two:
 
 - **Firedancer with the Hexis Concorde**, which has the Hexis arb built in. It is released
   privately by Hexis, so it needs a GitHub account Hexis has given access to and the arb
@@ -14,7 +15,7 @@ Agave. It handles two builds:
 and `firedancer.service` runs the binary and the config in `/home/sol/firedancer`, which
 the validator user owns. Anyone who can log in as `sol` can replace either and has root at
 the next start. Guard that SSH key the way you guard the admin's. See the
-[security model](../README.md#security-model).
+[security model](security-model.md).
 
 ## Vanilla Firedancer
 
@@ -108,7 +109,7 @@ scripts on a real host: stage it and read the plan on a testnet or spare machine
     --client firedancer --fd-tag '<tag>'
 ```
 
-`arise.sh` provisions the host and writes `validator.sh` as the record of the validator's settings (identity, vote account, entrypoints, Block Engine, shred receivers), leaves `sol.service` disabled, then runs `reawaken.sh stage` for you — the same staging a migrated host gets. Staging starts nothing. Start it with `./reawaken.sh cutover --host <host> --ssh-key <key>`: with nothing running there is nothing to stop, so it checks the config, asks once and starts `firedancer.service`. Pass `--hexis-signer <signing_key.json>` to use the arb signer Hexis issued; otherwise one is generated. There is no Agave client on such a host, so `reawaken.sh rollback` has nothing to go back to until you install one beside Firedancer — see [Changing client](../README.md#changing-client-on-a-host-that-already-runs-one).
+`arise.sh` provisions the host and writes `validator.sh` as the record of the validator's settings (identity, vote account, entrypoints, Block Engine, shred receivers), leaves `sol.service` disabled, then runs `reawaken.sh stage` for you — the same staging a migrated host gets. Staging starts nothing. Start it by running the same goal again (`./system.sh firedancer --host <host> --ssh-key <key>`): with nothing running there is nothing to stop, so it checks the config, asks once and starts `firedancer.service`. Pass `--hexis-signer <signing_key.json>` to use the arb signer Hexis issued; otherwise one is generated. There is no Agave client on such a host, so there is nothing to roll back to until you install one beside Firedancer — see [Changing client](arise.md#changing-client-on-a-host-that-already-runs-one).
 
 ## Moving to Firedancer (`reawaken.sh`)
 
@@ -130,7 +131,8 @@ so on a Hexis or Jito host there is normally nothing to pass but the release.
 ./reawaken.sh status   --host <ip> --ssh-key ~/.ssh/<key>
 
 # A Firedancer host set up by an older copy of these scripts: rewrite its unit so
-# every start fetches the snapshot from the mirror when needed. Restarts nothing.
+# every start fetches the snapshot from the mirror when needed, and keep package
+# upgrades from restarting Firedancer. Restarts nothing.
 ./reawaken.sh unit --host <ip> --ssh-key ~/.ssh/<key>
 
 # Later, on a host already running Firedancer: a newer release, or the one before
@@ -281,9 +283,11 @@ Firedancer fills it in.
 ## Swapping the staked identity
 
 `arise.sh` starts a validator on an unstaked identity (`identity.json` is a symlink to
-`unstaked_identity.json`); see [Swapping to staked identity](../README.md#swapping-to-staked-identity)
-in the README. With Firedancer on either side the steps are the same three (step down,
-carry the vote history, step up) but the commands differ. Nothing here automates them.
+`unstaked_identity.json`); see [exchange.md](exchange.md). With Firedancer on either side the
+steps are the same three (step down,
+carry the vote history, step up) but the commands differ. `exchange.sh` runs them for any
+pairing, two Firedancer hosts included (the one holding the identity then needs Firedancer
+26.11 or newer, for its `wait` command). By hand they are as below.
 
 ```bash
 # Host giving up the staked identity
@@ -324,5 +328,7 @@ sudo ~/firedancer/firedancer wait --config ~/firedancer/config.toml --min-idle-s
 **A `firedancer` command says `[arb.signer_key_path] is empty`** — it was run without `--config /home/sol/firedancer/config.toml`.
 
 **`firedancer wait` says "insufficient permissions"** — it needs `sudo`.
+
+**Firedancer restarted on its own, around the time of the nightly package updates** — `needrestart` restarts every service whose libraries an upgrade replaced, and an automatic libc6 update is enough. `ps` shows it while it happens as `systemctl restart ... firedancer.service ...` under `unattended-upgrade`, and `/var/log/apt/history.log` has the upgrade at the same minute. `cutover`, `upgrade` and `unit` write `/etc/needrestart/conf.d/90-validator.conf`, which takes `firedancer.service` and `sol.service` out of that; on a host set up before they did, `./reawaken.sh unit` adds it and restarts nothing. Security updates still install, and Firedancer picks the new libraries up at its next restart.
 
 **Firedancer downloads the full snapshot at start anyway** — the pre-start step did not put a current one on disk. `journalctl -u firedancer | grep 'snapshot pre-download'` says why: the mirror did not answer, no trusted validator served the same snapshot, or the download ran past its deadline. The download from the peers takes about an hour; nothing is wrong. A host staged by an older copy of these scripts has no pre-start step at all: `./reawaken.sh unit` adds it.
