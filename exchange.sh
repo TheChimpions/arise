@@ -12,9 +12,8 @@
 # to the other, so no key of one is ever placed on the other, and the vote
 # history is passed along through this machine.
 #
-# Either host may run Agave (any build: Jito, Hexis) or Firedancer, as long as
-# one of the two runs Agave. Between two Firedancer hosts, use Firedancer's own
-# 'failover promote' command on the standby.
+# Either host may run Agave (any build: Jito, Hexis, AgaveYuca) or Firedancer
+# (any build: vanilla, Hexis Concorde, FireYuca), in any pairing.
 
 set -euo pipefail
 
@@ -42,9 +41,11 @@ SSH_KEY_BOTH=""
 FROM_KEY=""
 TO_KEY=""
 SOL_USER="sol"
+ADMIN_USER="monarch"
 MIN_IDLE_TIME=2
 MAX_DELINQUENT_STAKE=5
 USE_VOTE_HISTORY=true
+RPC_URL=""
 ASSUME_YES=false
 DRY_RUN=false
 
@@ -73,8 +74,10 @@ Required:
                                 An address or a Host alias from your SSH config
   --to <host>                   The standby that takes it
 
-Either may run Agave or Firedancer, but not both Firedancer: between two
-Firedancer hosts use 'firedancer failover promote' on the standby.
+Either may run Agave or Firedancer, in any pairing. Between two Firedancer
+hosts the window is found with 'firedancer wait' on --from, which needs
+Firedancer 26.11 or newer there. That one command runs as root, through the
+admin user; everything else runs as the validator user.
 
 Options:
   --ssh-key <path>              SSH key for both hosts (default: the alias's
@@ -82,6 +85,9 @@ Options:
   --from-ssh-key <path>         SSH key for --from only
   --to-ssh-key <path>           SSH key for --to only
   --sol-user <name>             The validator user on both hosts (default: sol)
+  --admin-user <name>           The user that holds sudo on --from (default:
+                                monarch). Only used between two Firedancer
+                                hosts: 'firedancer wait' has to run as root
   --min-idle-time <minutes>     Minutes without a leader slot to wait for
                                 (default: 2)
   --max-delinquent-stake <pct>  Do not go ahead while more than this share of
@@ -91,6 +97,10 @@ Options:
                                 voted on is finalized, and only then give --to
                                 the identity. Slower by about half a minute.
                                 For when --to cannot read the file --from writes
+  --rpc-url <url>               An RPC of the cluster the validators are on.
+                                Only needed for --no-vote-history between two
+                                Firedancer hosts, where neither has an RPC of
+                                its own to ask about finality
   --yes                         Do not ask before step 3
   --dry-run                     Read both hosts, run the checks, print what
                                 would run, and change nothing
@@ -102,7 +112,7 @@ Checks before anything changes:
   - ~/staked_identity.json is the same key on both hosts
   - --to is not already running the staked identity
   - the two hosts do not share an unstaked identity
-  - both name the same vote account in validator.sh
+  - both vote for the same account (validator.sh, or the Firedancer config)
   - the vote history file is there on --from (unless --no-vote-history)
 EOF
   exit "${1:-1}"
@@ -114,6 +124,7 @@ RE_HOST='^[A-Za-z0-9][A-Za-z0-9._:-]*$'
 RE_USER='^[a-z_][a-z0-9_-]{0,31}$'
 RE_PUBKEY='^[1-9A-HJ-NP-Za-km-z]{32,44}$'
 RE_PATH='^/[A-Za-z0-9._/+-]+$'
+RE_URL='^https?://[A-Za-z0-9._:/?=&%-]+$'
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -123,9 +134,11 @@ while [[ $# -gt 0 ]]; do
     --from-ssh-key)         need_arg "$@"; FROM_KEY="$2";             shift 2 ;;
     --to-ssh-key)           need_arg "$@"; TO_KEY="$2";               shift 2 ;;
     --sol-user)             need_arg "$@"; SOL_USER="$2";             shift 2 ;;
+    --admin-user)           need_arg "$@"; ADMIN_USER="$2";           shift 2 ;;
     --min-idle-time)        need_arg "$@"; MIN_IDLE_TIME="$2";        shift 2 ;;
     --max-delinquent-stake) need_arg "$@"; MAX_DELINQUENT_STAKE="$2"; shift 2 ;;
     --no-vote-history)      USE_VOTE_HISTORY=false;                   shift ;;
+    --rpc-url)              need_arg "$@"; RPC_URL="$2";              shift 2 ;;
     --yes)                  ASSUME_YES=true;                          shift ;;
     --dry-run)              DRY_RUN=true;                             shift ;;
     -h|--help)              usage 0 ;;
@@ -138,8 +151,10 @@ done
 [[ "$FROM_HOST" =~ $RE_HOST ]] || die "--from is not a valid host: $FROM_HOST"
 [[ "$TO_HOST" =~ $RE_HOST ]]   || die "--to is not a valid host: $TO_HOST"
 [[ "$SOL_USER" =~ $RE_USER ]]  || die "--sol-user is not a valid user name: $SOL_USER"
+[[ "$ADMIN_USER" =~ $RE_USER ]] || die "--admin-user is not a valid user name: $ADMIN_USER"
 [[ "$MIN_IDLE_TIME" =~ ^[0-9]{1,4}$ ]] || die "--min-idle-time must be a number of minutes: $MIN_IDLE_TIME"
 [[ "$MAX_DELINQUENT_STAKE" =~ ^[0-9]{1,3}$ ]] || die "--max-delinquent-stake must be a percentage: $MAX_DELINQUENT_STAKE"
+[[ -z "$RPC_URL" || "$RPC_URL" =~ $RE_URL ]] || die "--rpc-url is not a valid http(s) URL"
 
 # ---------------------------------------------------------------------------
 # The two hosts. Each has its own address, key and SSH options.
@@ -210,6 +225,13 @@ FD_BIN=${FD_EXEC%% *}
 FD_CONFIG=$(printf '%s\n' "$FD_EXEC" | sed -n 's/.*--config[ =]\([^ ]*\).*/\1/p')
 f fd_bin "$FD_BIN"
 f fd_config "$FD_CONFIG"
+FD_WAIT=no
+if [ -n "$FD_BIN" ] && "$FD_BIN" --help 2>&1 | grep -q '^ *wait '; then FD_WAIT=yes; fi
+f fd_wait "$FD_WAIT"
+if [ -n "$FD_CONFIG" ] && [ -r "$FD_CONFIG" ]; then
+  f fd_vote_account "$(awk '$1=="vote_account" { gsub(/"/,"",$3); print $3; exit }' "$FD_CONFIG")"
+fi
+f solana "$(command -v solana 2>/dev/null || true)"
 FD_NOW=""
 if [ -n "$FD_BIN" ] && [ -n "$FD_CONFIG" ] && systemctl is-active --quiet firedancer 2>/dev/null; then
   FD_NOW=$("$FD_BIN" get-identity --config "$FD_CONFIG" 2>/dev/null | tail -1 || true)
@@ -323,8 +345,15 @@ if [[ "$(fact "$TO_FACTS" fd_active)" == "active" ]]; then TO_CLIENT="firedancer
 elif [[ "$(fact "$TO_FACTS" agave_active)" == "active" ]]; then TO_CLIENT="agave"
 else die "No validator is running on ${TO_SOL}. The standby must be up and caught up before it can take the identity"
 fi
+BOTH_FD=false
 if [[ "$TO_CLIENT" == "firedancer" && "$FROM_CLIENT" == "firedancer" ]]; then
-  die "Both hosts run Firedancer. This script does not move an identity between two of them — use 'firedancer failover promote' on ${TO_SOL} instead"
+  BOTH_FD=true
+  [[ "$(fact "$FROM_FACTS" fd_wait)" == "yes" ]] \
+    || die "Both hosts run Firedancer, and the one on ${FROM_SOL} has no 'wait' command to find a window with no leader slot (it came with 26.11). Upgrade it first"
+  if ! $USE_VOTE_HISTORY; then
+    [[ -n "$RPC_URL" ]] || die "--no-vote-history between two Firedancer hosts needs --rpc-url: neither has an RPC of its own to ask about finality"
+    [[ "$(fact "$TO_FACTS" solana)" =~ $RE_PATH ]] || die "The solana command was not found on ${TO_SOL}, so finality cannot be asked about from there"
+  fi
 fi
 TO_HOME="/home/${SOL_USER}"
 [[ "$(fact "$TO_FACTS" staked)" == "$STAKED_PK" ]] || die "staked_identity.json on ${TO_SOL} is not the identity ${FROM_SOL} holds (${STAKED_PK}). Found: $(fact "$TO_FACTS" staked)"
@@ -365,18 +394,26 @@ fi
 [[ "$TO_NOW" != "$STAKED_PK" ]] || die "${TO_SOL} is already running the staked identity ${STAKED_PK}"
 [[ "$TO_NOW" != "$FROM_UNSTAKED_PK" ]] || die "Both hosts have the same unstaked identity (${TO_NOW}). After the move they would both run it — give one of them a new unstaked_identity.json first"
 $TO_HEALTHY || die "${TO_SOL} does not report itself healthy and caught up — it is not ready to take the identity"
-FROM_VOTE=$(fact "$FROM_FACTS" vote_account)
-TO_VOTE=$(fact "$TO_FACTS" vote_account)
+# The running client's own setup says which account it votes for
+if [[ "$FROM_CLIENT" == "firedancer" ]]; then FROM_VOTE=$(fact "$FROM_FACTS" fd_vote_account); else FROM_VOTE=$(fact "$FROM_FACTS" vote_account); fi
+if [[ "$TO_CLIENT" == "firedancer" ]]; then TO_VOTE=$(fact "$TO_FACTS" fd_vote_account); else TO_VOTE=$(fact "$TO_FACTS" vote_account); fi
 if [[ -n "$FROM_VOTE" && -n "$TO_VOTE" && "$FROM_VOTE" != "$TO_VOTE" ]]; then
-  die "The hosts name different vote accounts in validator.sh: ${FROM_VOTE} on ${FROM_SOL}, ${TO_VOTE} on ${TO_SOL}"
+  die "The hosts vote for different accounts: ${FROM_VOTE} on ${FROM_SOL}, ${TO_VOTE} on ${TO_SOL}"
 fi
-[[ -n "$TO_VOTE" ]] || log_warn "No --vote-account in validator.sh on ${TO_SOL}: could not check that it votes for the same account"
+[[ -n "$FROM_VOTE" ]] || log_warn "No vote account found in the setup of ${FROM_SOL}: could not check that both vote for the same account"
+[[ -n "$TO_VOTE" ]] || log_warn "No vote account found in the setup of ${TO_SOL}: could not check that both vote for the same account"
 
-# One of the two always runs Agave. It is the one asked about the leader
-# schedule and about slots: Firedancer has no command for the first that runs
-# without root, and no RPC for the second.
+# A host that runs Agave is the one asked about the leader schedule and about
+# slots. Between two Firedancer hosts, the one holding the identity is asked for
+# the window with its own 'wait' (nothing stops, so its snapshot check is left
+# out), and slots are asked of the RPC given with --rpc-url.
 WINDOW_ARGS="--min-idle-time ${MIN_IDLE_TIME} --max-delinquent-stake ${MAX_DELINQUENT_STAKE} --skip-new-snapshot-check"
-if [[ "$FROM_CLIENT" == "agave" ]]; then
+if $BOTH_FD; then
+  RPC_SIDE="to"
+  WINDOW_WHERE="$FROM_SOL"
+  WINDOW_CMD="${FROM_BIN} wait --min-idle-seconds $((MIN_IDLE_TIME * 60)) --max-delinquent-stake ${MAX_DELINQUENT_STAKE} --skip-snapshot-check --config ${FROM_FD_CONFIG}"
+  RPC_SOLANA="$(fact "$TO_FACTS" solana) -u '${RPC_URL}'"
+elif [[ "$FROM_CLIENT" == "agave" ]]; then
   RPC_SIDE="from"
   WINDOW_WHERE="$FROM_SOL"
   WINDOW_CMD="${FROM_BIN} --ledger ${FROM_LEDGER} wait-for-restart-window ${WINDOW_ARGS}"
@@ -402,7 +439,11 @@ fi
 if $DRY_RUN; then
   log_info ""
   log_info "[DRY RUN] Nothing was changed. A real run would:"
-  log_info "[DRY RUN]   on ${WINDOW_WHERE}:  ${WINDOW_CMD}"
+  if $BOTH_FD; then
+    log_info "[DRY RUN]   on ${ADMIN_USER}@${FROM_ADDR}, as root:  ${WINDOW_CMD}"
+  else
+    log_info "[DRY RUN]   on ${WINDOW_WHERE}:  ${WINDOW_CMD}"
+  fi
   log_info "[DRY RUN]   on ${FROM_SOL}:  ${FROM_DROP}"
   log_info "[DRY RUN]   on ${FROM_SOL}:  ln -sfn unstaked_identity.json ${FROM_HOME}/identity.json"
   if $USE_VOTE_HISTORY; then
@@ -423,6 +464,15 @@ to_identity_now() {
     | awk '$1 == "Identity:" { print $2; found = 1; exit } { last = $1 } END { if (!found) print last }' || true
 }
 
+# 'firedancer wait' refuses to run without root. Settled before anything is
+# asked or changed: how the admin user on --from reaches root.
+if $BOTH_FD; then
+  SSH_OPTS=("${FROM_OPTS[@]}")
+  ADMIN_HOST="${ADMIN_USER}@${FROM_ADDR}"
+  can_ssh "$ADMIN_HOST" || die "Cannot log in as ${ADMIN_HOST}, which is needed to run 'firedancer wait' as root. Pass --admin-user if the user that holds sudo has another name"
+  ask_sudo_pass || die "No root access on ${FROM_ADDR} — nothing was changed"
+fi
+
 if ! $ASSUME_YES; then
   echo ""
   read -r -p "Move ${STAKED_PK} from ${FROM_ADDR} to ${TO_ADDR}? Type yes to go ahead: " ANSWER || ANSWER=""
@@ -433,7 +483,9 @@ fi
 # Step 2: a window with no leader slot
 # ---------------------------------------------------------------------------
 log_info "Step 2: Waiting for ${MIN_IDLE_TIME} minutes without a leader slot (asked of ${WINDOW_WHERE})"
-if [[ "$WINDOW_WHERE" == "$FROM_SOL" ]]; then
+if $BOTH_FD; then
+  admin_root_exec "$WINDOW_CMD" </dev/null || die "No window was found — nothing was changed"
+elif [[ "$WINDOW_WHERE" == "$FROM_SOL" ]]; then
   from_ssh "$WINDOW_CMD" </dev/null || die "No window was found — nothing was changed"
 else
   to_ssh "$WINDOW_CMD" </dev/null || die "No window was found — nothing was changed"

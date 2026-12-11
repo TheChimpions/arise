@@ -18,7 +18,9 @@ FD_DOCS_BRANCH="concorde-firedancer"
 # built in. Vanilla Firedancer (github.com/firedancer-io/firedancer) is source
 # only: the operator builds it and hands the binary over with --fd-binary. The
 # scripts set FD_FLAVOR_LABEL to the second when --vanilla is given, or when
-# the config already on the host has no [arb] table.
+# the config already on the host has no [arb] table. FireYuca (lib/yuca.sh) is a
+# third: a public release, set up as vanilla Firedancer plus the Yuca client's
+# table, and recognised by that table.
 FD_CONCORDE_LABEL="Firedancer with the Hexis Concorde"
 FD_VANILLA_LABEL="vanilla Firedancer"
 FD_FLAVOR_LABEL="$FD_CONCORDE_LABEL"
@@ -215,11 +217,13 @@ fd_key_label() {
   echo "$out"
 }
 
-# hexis | jito | agave — what the startup script is running today
+# hexis | yuca | jito | agave — what the startup script is running today
 fd_detect_source() {
   local text="$1"
   if fd_vsh_has "$text" "--arb-config"; then
     echo hexis
+  elif fd_vsh_has "$text" "--yuca-builders"; then
+    echo yuca
   elif fd_vsh_has "$text" "--block-engine-url" || fd_vsh_has "$text" "--tip-payment-program-pubkey"; then
     echo jito
   else
@@ -305,6 +309,7 @@ fd_toml_array() {
 #   FDC_SHRED_VERSION FDC_INTERFACE FDC_RSS_SIMPLE FDC_SNAPSHOT_ALLOW_LIST
 #   FDC_BUNDLE_URL FDC_TIP_PAY FDC_TIP_DIST FDC_TIP_AUTH FDC_COMMISSION_BPS
 #   FDC_SHRED_DESTS FDC_METRICS_ADDR FDC_RPC FDC_VANILLA
+#   FDC_YUCA_BUILDERS FDC_YUCA_STREAMS (FireYuca: the client's table, from lib/yuca.sh)
 # Top-level keys come first: Firedancer rejects one that sits below a table.
 fd_render_base_config() {
   local generator="$1"
@@ -342,11 +347,14 @@ $(fd_toml_array "$FDC_ENTRYPOINTS")
     expected_genesis_hash = "${FDC_GENESIS_HASH}"
 EOF
   [[ -n "${FDC_SHRED_VERSION:-}" ]] && echo "    expected_shred_version = ${FDC_SHRED_VERSION}"
-  cat <<EOF
+  # FireYuca starts at 26.11, runs Alpenglow only, and warns about the key.
+  if [[ -z "${FDC_YUCA_BUILDERS:-}" ]]; then
+    cat <<EOF
     # Needed up to 26.10.x, where it is off by default and the validator stops once
     # the snapshot loads. From 26.11 Alpenglow is always on and this is ignored.
     alpenglow = true
 EOF
+  fi
 
   if [[ -n "${FDC_SNAPSHOT_ALLOW_LIST:-}" ]]; then
     cat <<EOF
@@ -438,6 +446,10 @@ EOF
 [tiles.rpc]
     enabled = true
 EOF
+  fi
+
+  if [[ -n "${FDC_YUCA_BUILDERS:-}" ]]; then
+    yuca_render_fd_table "$FDC_YUCA_BUILDERS" "${FDC_YUCA_STREAMS:-}"
   fi
 }
 
@@ -884,6 +896,15 @@ if ! $fd_started; then
 fi
 echo "firedancer.service restarted"
 EOF
+}
+
+# fd_agave_client_cmd <validator.sh path> — shell text for the host that says
+# "yes" or "no": is there an agave-validator behind that validator.sh? A host
+# set up for Firedancer alone has the script, as the record of its settings,
+# and no client to start from it. Looked for where validator.sh looks (its own
+# PATH line) and where the installers put one.
+fd_agave_client_cmd() {
+  printf '%s' "PATH=\"\$(grep -m1 '^export PATH=' $1 2>/dev/null | cut -d'\"' -f2):\$HOME/.local/share/solana/install/releases/active_release/bin:\$HOME/.local/share/solana/install/active_release/bin\" command -v agave-validator >/dev/null 2>&1 && echo yes || echo no"
 }
 
 # fd_chown_cmd <user> — root shell text that hands files to a user and that

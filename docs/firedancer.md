@@ -1,7 +1,8 @@
 # Firedancer
 
 `reawaken.sh` moves a validator onto Firedancer, upgrades it there, and takes it back to
-Agave. It handles two builds:
+Agave. It handles three builds; the third, **FireYuca** (Firedancer with the Yuca leader
+client, a public release), has its own page: [yuca.md](yuca.md). The other two:
 
 - **Firedancer with the Hexis Concorde**, which has the Hexis arb built in. It is released
   privately by Hexis, so it needs a GitHub account Hexis has given access to and the arb
@@ -284,9 +285,9 @@ Firedancer fills it in.
 `arise.sh` starts a validator on an unstaked identity (`identity.json` is a symlink to
 `unstaked_identity.json`); see [Swapping to staked identity](../README.md#swapping-to-staked-identity)
 in the README. With Firedancer on either side the steps are the same three (step down,
-carry the vote history, step up) but the commands differ. `exchange.sh` runs them when one
-of the two hosts runs Agave; between two Firedancer hosts they are done by hand, as below, or
-with `firedancer failover promote`.
+carry the vote history, step up) but the commands differ. `exchange.sh` runs them for any
+pairing, two Firedancer hosts included (the one holding the identity then needs Firedancer
+26.11 or newer, for its `wait` command). By hand they are as below.
 
 ```bash
 # Host giving up the staked identity

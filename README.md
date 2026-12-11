@@ -21,12 +21,12 @@ and [docs/firedancer.md](docs/firedancer.md). Without that access, leave `--hexi
 
 | Script | What it is | What it does |
 |---|---|---|
-| `arise.sh` | Raising a new shadow soldier | **Start here for a new server.** Turns a fresh server into a validator: disks, kernel tuning, Jito build or Hexis binary, region detection, systemd, firewall, perch watchtower |
-| `system.sh` | The System: status window and quests | **Start here for any server that already runs a validator.** Reports what the host runs and routes each move to the script that owns it |
+| `system.sh` | The System: status window and quests | **Start here, for every server: it is the one script you run.** Reports what the host runs and hands each move to the script that owns it. On a new server it asks for what the setup needs and runs `arise.sh` |
+| `arise.sh` | Raising a new shadow soldier | Turns a fresh server into a validator: disks, kernel tuning, Jito build or Hexis binary, region detection, systemd, firewall, perch watchtower. Run through `system.sh` |
 | `ascend.sh` | Levelling up | Upgrades the Hexis Agave client, or moves a Jito / plain Agave validator onto it |
-| `reawaken.sh` | A Re-Awakening | Moves a running validator onto Firedancer (vanilla, or with the Hexis Concorde), upgrades it there, and takes it back |
+| `reawaken.sh` | A Re-Awakening | Moves a running validator onto Firedancer (vanilla, FireYuca, or with the Hexis Concorde), upgrades it there, and takes it back |
 
-- New server: [Prerequisites](#prerequisites), then [Usage](#usage)
+- New server: [Prerequisites](#prerequisites), then `./system.sh --host <ip> --ssh-key <key>`. At a terminal it asks which client to set up and for your staked identity file, vote account, cluster and Jito tip commission (and the Yuca builders, for a Yuca client), shows the command those answers make, and runs it once you say yes. Everything `arise.sh` takes ([Usage](#usage)) can be given after `--` instead, and is then not asked for
 - Server that already runs a validator: [`system.sh`](#servers-that-already-run-a-validator)
 - What the scripts trust and what they check: [Security model](#security-model) and [SECURITY.md](SECURITY.md)
 
@@ -95,10 +95,12 @@ On the **target server**:
 | **Jito + Hexis** | `--client jito --hexis --hexis-tag <tag>` | Private Hexis release, fetched locally with `gh` (or `--hexis-binary <path>`). Mainnet only |
 | **Firedancer** (Hexis Concorde) | `--client firedancer --fd-tag <tag>` | Private release, fetched locally with `gh` (or `--fd-binary <path>`). Mainnet only |
 | **Firedancer** (vanilla) | `--client firedancer --fd-vanilla --fd-binary <path>` | A binary you built from `firedancer-io/firedancer`, which publishes source only. Any network |
+| **AgaveYuca** (Jito + Yuca) | `--client jito --yuca --yuca-builders <list>` | Public release of `yuca-gg/agaveyuca`, fetched locally with `curl` and checked (or `--yuca-binary <path>`). No BAM |
+| **FireYuca** (Firedancer + Yuca) | `--client firedancer --yuca --yuca-builders <list>` | Public release of `yuca-gg/fireyuca`, fetched locally with `curl` and checked (or `--fd-binary <path>`) |
 
 Leave `--client-version` off and the script lists recent release tags to pick from.
 
-Hexis and Firedancer installs have their own pages: [docs/hexis.md](docs/hexis.md) and [docs/firedancer.md](docs/firedancer.md).
+Hexis, Firedancer and Yuca installs have their own pages: [docs/hexis.md](docs/hexis.md), [docs/firedancer.md](docs/firedancer.md) and [docs/yuca.md](docs/yuca.md).
 
 **Jito on either network.** `--client jito` writes the Block Engine URL, shred receiver,
 tip programs and merkle root upload authority for the network you chose: testnet has its
@@ -325,7 +327,7 @@ To go live, move the staked identity from the host that holds it to this one wit
 
 It waits for a window with no leader slot, drops the old host to its unstaked identity, passes the vote history file to the new host through your machine, and gives the new host the staked identity. `identity.json` is repointed on both, so a restart of either keeps what it was given. Neither host logs in to the other, so no key of one is placed on the other. If the new host does not take the identity, the old one is given it back.
 
-- Either host may run Agave (Jito and Hexis included) or Firedancer, as long as one of the two runs Agave, so a move can be undone by swapping `--from` and `--to`. Between two Firedancer hosts, use `firedancer failover promote` on the standby, or the steps in [docs/firedancer.md](docs/firedancer.md#swapping-the-staked-identity).
+- Either host may run Agave (Jito and Hexis included) or Firedancer, in any pairing, so a move can be undone by swapping `--from` and `--to`. Between two Firedancer hosts the window with no leader slot is found with `firedancer wait` on `--from`, which needs Firedancer 26.11 or newer there and runs as root through the admin user (`--admin-user`, default `monarch`); `--no-vote-history` then also needs `--rpc-url`. The steps by hand are in [docs/firedancer.md](docs/firedancer.md#swapping-the-staked-identity).
 - It logs in as the validator user only, and needs no sudo on either host.
 - The new host must be running, caught up, and have the same `~/staked_identity.json`. The script refuses otherwise, and also when the two hosts share an unstaked identity.
 - `--no-vote-history` passes no file. It waits until everything the old host can have voted on is finalized, then gives the identity over. Use it when the new host cannot read the file the old one writes.
@@ -443,7 +445,8 @@ A goal names the client the host should end up running, and `system.sh` works ou
 - **stage, then cutover** is `reawaken.sh stage` on the first call and `reawaken.sh cutover` once that Firedancer is staged. If the other Firedancer is what is staged, the goal stages the one you asked for instead of cutting over to the wrong one.
 - **back** is `reawaken.sh rollback`, when the goal is the Agave-family client kept behind Firedancer. For a different one the new client is installed behind Firedancer while it keeps running, and `rollback` then starts it, so the validator is stopped once: `arise.sh` does that for `jito` and `agave`, and for `hexis` it is `ascend.sh migrate` without `--restart` followed by `reawaken.sh rollback`.
 - **`arise.sh`** moves use the flags it recorded on the host, or ones read back from `validator.sh` (see above). `system.sh` shows the command, asks for your identity file, and asks once more before running it, because `arise.sh` itself restarts an Agave-family validator at the next window without asking.
-- **`upgrade`** is the newest Hexis release on a Hexis Agave or Concorde host, a binary you built on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
+- **`agaveyuca`** and **`fireyuca`** are two more goals, for the Yuca leader client: `agaveyuca` is an `arise.sh` move like `jito`, `fireyuca` a Firedancer move like `vanilla` but from a public release. Their table, and the builders they need, are in [docs/yuca.md](docs/yuca.md).
+- **`upgrade`** is the newest Yuca release on an AgaveYuca or FireYuca host, the newest Hexis release on a Hexis Agave or Concorde host, a binary you built on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
 
 ```bash
 ./system.sh upgrade    --host <ip> --ssh-key ~/.ssh/<key>
@@ -464,7 +467,7 @@ Other things it makes of a host:
 | A Firedancer installed some other way (not in `/home/sol/firedancer`) | reported as what its config says it is, and left alone |
 | A validator user other than `sol` | everything except the `arise.sh` moves, which only know `sol` |
 
-`system.sh` only ever fetches the Hexis builds. Vanilla Firedancer is yours to build, and Jito and plain Agave are built on the host by `arise.sh`.
+`system.sh` only ever fetches the Hexis and Yuca builds. Vanilla Firedancer is yours to build, and Jito and plain Agave are built on the host by `arise.sh`.
 
 A cutover that needed a reboot (see [docs/firedancer.md](docs/firedancer.md#moving-to-firedancer-reawakensh)) leaves its last steps undone, because
 Firedancer comes up by itself after the reboot. `system.sh` sees that jag-snap is still

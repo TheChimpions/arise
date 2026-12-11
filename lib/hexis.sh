@@ -122,7 +122,8 @@ RE_ARISE_FLAG_VALUE='^[A-Za-z0-9._:/@=,+-]+$'
 ARISE_FLAGS_NOT_KEPT=" --host --ssh-key --host-key-fingerprint --root-user --admin-user --identity \
 --restart --start --dry-run --confirm-format --min-idle-time --max-delinquent-stake --github-ssh-key \
 --metrics-config --hexis-jup-key --hexis-metrics-config \
---hexis-binary --hexis-setup-binary --hexis-config --hexis-signer --fd-binary --concorde-tables "
+--hexis-binary --hexis-setup-binary --hexis-config --hexis-signer --fd-binary --concorde-tables \
+--yuca-binary "
 
 # arise_flags_record <arise.sh arguments...> — the lines of the flags file for
 # those arguments. A flag given twice is kept once, with its last value, which
@@ -173,7 +174,7 @@ arise_flags_command() {
 
 # arise_flags_for <recorded flags on one line> <client> [version] — the same
 # flags for a run that sets the host up as <client>: the client, its version and
-# everything that belongs to another client (Hexis, Firedancer) are left out,
+# everything that belongs to another client (Hexis, Yuca, Firedancer) are left out,
 # and the new client is put at the end. A repo given for the old client goes
 # too, unless the client stays the same. Without a version none is named, and
 # arise.sh lists the recent ones to choose from.
@@ -191,9 +192,9 @@ arise_flags_for() {
       [[ "$tok" != --* ]] && continue
     fi
     case "$tok" in
-      --client|--client-version|--fd-tag|--fd-asset|--hexis-*) drop_value=true; continue ;;
+      --client|--client-version|--fd-tag|--fd-asset|--hexis-*|--yuca-*) drop_value=true; continue ;;
       --client-repo) if ! $same; then drop_value=true; continue; fi ;;
-      --hexis|--fd-vanilla|--build-client) continue ;;
+      --hexis|--yuca|--fd-vanilla|--build-client) continue ;;
     esac
     out+="${out:+ }${tok}"
   done
@@ -271,6 +272,22 @@ fi
 
 # hexis_can_prompt — true when a person is there to answer: a terminal on both
 # ends and no --yes. HEXIS_ASSUME_TTY=1 stands in for the terminal in tests.
+# system_cmd [goal] — the ./system.sh command for the host a script is working
+# on. Every script names this one when it tells the operator what to run next:
+# system.sh is the only entry point, and it hands each step to the script that
+# owns it. Run from system.sh, the host is named the way the operator named it.
+system_cmd() {
+  local out="./system.sh${1:+ $1}"
+  if [[ -n "${SYSTEM_SHOWN_ARGS:-}" ]]; then
+    out+=" ${SYSTEM_SHOWN_ARGS}"
+  else
+    out+=" --host ${SSH_HOST:-<host>} --ssh-key ${SSH_KEY:-<key>}"
+    [[ "${SOL_USER:-sol}" != "sol" ]] && out+=" --user ${SOL_USER}"
+    [[ "${ADMIN_USER:-monarch}" != "monarch" ]] && out+=" --admin-user ${ADMIN_USER}"
+  fi
+  printf '%s' "$out"
+}
+
 hexis_can_prompt() {
   [[ "${ASSUME_YES:-false}" == true ]] && return 1
   [[ "${HEXIS_ASSUME_TTY:-}" == 1 ]] && return 0
@@ -795,7 +812,7 @@ if [ -f "$perch_cfg" ] && [ -n "$perch_bin" ]; then
   if grep -q "^[[:space:]]*firedancer_url[[:space:]]*=[[:space:]]*\"${perch_fd_url}\"" "$perch_cfg"; then
     echo "perch: already reads Firedancer's metrics at ${perch_fd_url}"
   elif [ "$(printf '%s\n' "$perch_fd_min" "${perch_ver:-0}" | sort -V | head -1)" != "$perch_fd_min" ]; then
-    echo "perch: ${perch_ver:-this version} cannot read Firedancer's metrics — that needs perch ${perch_fd_min} or newer. Upgrade perch, then run cutover again."
+    echo "perch: ${perch_ver:-this version} cannot read Firedancer's metrics — that needs perch ${perch_fd_min} or newer. Upgrade perch, then run the same goal again."
   else
     # The entry for this machine: the only one there is, or the only one whose
     # node_exporter is on loopback. The new line goes right under its url.

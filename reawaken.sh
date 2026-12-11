@@ -7,8 +7,9 @@
 #  ██║  ██║███████╗██║  ██║╚███╔███╔╝██║  ██║██║  ██╗███████╗██║ ╚████║
 #  ╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═══╝
 #
-# Move a running validator onto Firedancer: the Hexis Concorde build, or with
-# --vanilla a build of vanilla Firedancer that you made yourself.
+# Move a running validator onto Firedancer: the Hexis Concorde build, FireYuca
+# (Firedancer with the Yuca client), or with --vanilla a build of vanilla
+# Firedancer that you made yourself.
 #
 #   reawaken.sh stage     Put the binary, config, arb signer, unit and firewall rules in
 #                       place. Reads the existing validator.sh — Hexis Agave, Jito or
@@ -31,7 +32,7 @@
 set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib"
-for lib in hexis.sh firedancer.sh remote.sh; do
+for lib in hexis.sh yuca.sh firedancer.sh remote.sh; do
   if [[ ! -f "${LIB_DIR}/${lib}" ]]; then
     echo "Missing ${LIB_DIR}/${lib} — run this from a checkout, not as a lone copied file" >&2
     exit 1
@@ -39,6 +40,8 @@ for lib in hexis.sh firedancer.sh remote.sh; do
 done
 # shellcheck source=lib/hexis.sh
 source "${LIB_DIR}/hexis.sh"
+# shellcheck source=lib/yuca.sh
+source "${LIB_DIR}/yuca.sh"
 # shellcheck source=lib/firedancer.sh
 source "${LIB_DIR}/firedancer.sh"
 # shellcheck source=lib/remote.sh
@@ -74,6 +77,9 @@ FD_ASSET=""                  # picked from the host's CPU when empty
 FD_PREVIOUS=false
 FD_VANILLA=false            # --vanilla, or worked out from the config on the host
 FD_CONCORDE=false           # --concorde: the Concorde, on a host whose Firedancer is vanilla
+FD_YUCA=false               # --yuca, a FireYuca tag, or worked out from the config on the host
+YUCA_BUILDERS="${YUCA_BUILDERS:-}"   # --yuca-builders, or the environment
+YUCA_BUNDLE_STREAMS=""
 FD_DIR=""                    # defaults to /home/$SOL_USER/firedancer
 FD_USER=""                   # defaults to $SOL_USER — see usage
 FD_BASE=""                   # defaults to <agave ledger>/firedancer
@@ -132,7 +138,15 @@ Binary (stage, upgrade):
   --fd-tag <tag>                Hexis Firedancer release, e.g. 'v26.10.8+concorde.4'.
                                 Fetched with your local gh CLI and verified against
                                 the release checksums
+                                A FireYuca release, e.g. 'v26.11.3+fireyuca.1', is public:
+                                fetched with curl from ${YUCA_FIRE_REPO} and verified the
+                                same way. Its tag is what says it is FireYuca
   --fd-binary <path>            Pre-downloaded binary instead
+  --yuca                        FireYuca: Firedancer with the Yuca leader client. Set up
+                                as vanilla Firedancer (no arb signer, nothing opened to
+                                Hexis, metrics on 127.0.0.1) plus the client's table.
+                                Needed with --fd-binary, or to take the newest release
+                                without naming it; a FireYuca --fd-tag says the same
   --vanilla                    Vanilla Firedancer (firedancer-io/firedancer), not the
                                 Hexis Concorde. It is published as source only: build it
                                 for this host's CPU and pass the result with --fd-binary.
@@ -147,6 +161,15 @@ Binary (stage, upgrade):
                                 current one, instead of a new one
   --fd-asset <name>             Build to take from the release. Default: picked from
                                 the host's CPU (zen5, zen4, or the generic AVX2 build)
+
+Yuca client (stage, upgrade; FireYuca only):
+  --yuca-builders <list>        The builders the Yuca team gave you, primary first:
+                                <host:port>[,<host:port>]. Also read from \$YUCA_BUILDERS,
+                                from the Firedancer config already on the host, and from
+                                an AgaveYuca validator.sh
+  --yuca-bundle-streams <1-4>   Streams each builder session opens for forwarded Block
+                                Engine bundles. Default: what the config on the host
+                                says, else the build's own default
 
 Arb signer (stage):
   --hexis-signer <path>         The signing_key.json Hexis gave you. Not needed when
@@ -236,6 +259,9 @@ while [[ $# -gt 0 ]]; do
     --previous)         FD_PREVIOUS=true; shift ;;
     --vanilla)         FD_VANILLA=true; shift ;;
     --concorde)         FD_CONCORDE=true; shift ;;
+    --yuca)             FD_YUCA=true; shift ;;
+    --yuca-builders)    need_arg "$@"; YUCA_BUILDERS="$2"; shift 2 ;;
+    --yuca-bundle-streams) need_arg "$@"; YUCA_BUNDLE_STREAMS="$2"; shift 2 ;;
     --fd-dir)           need_arg "$@"; FD_DIR="$2"; shift 2 ;;
     --fd-user)          need_arg "$@"; FD_USER="$2"; shift 2 ;;
     --fd-base)          need_arg "$@"; FD_BASE="$2"; shift 2 ;;
@@ -316,6 +342,27 @@ if $FD_VANILLA && $FD_CONCORDE; then
   log_error "Pass either --vanilla or --concorde, not both"
   exit 1
 fi
+# A FireYuca release is known by its tag
+if [[ -n "$FD_TAG" ]] && yuca_is_fire_tag "$FD_TAG"; then
+  if $FD_VANILLA || $FD_CONCORDE; then
+    log_error "${FD_TAG} is a FireYuca release: it does not go with --vanilla or --concorde"
+    exit 1
+  fi
+  FD_YUCA=true
+elif $FD_YUCA && [[ -n "$FD_TAG" ]]; then
+  log_error "--yuca with --fd-tag ${FD_TAG}: that is not a FireYuca release (v<Firedancer>+fireyuca.<N>)"
+  exit 1
+fi
+if $FD_YUCA && { $FD_VANILLA || $FD_CONCORDE; }; then
+  log_error "Pass one of --yuca, --vanilla and --concorde"
+  exit 1
+fi
+if $FD_YUCA && { [[ -n "$FD_SIGNER" || -n "$FD_CONCORDE_TABLES" ]] || $FD_GENERATE_SIGNER || $FD_JUPITER_LEDGER_SET || $FD_OKX_LEDGER_SET; }; then
+  log_error "--hexis-signer, --generate-signer, --concorde-tables and the token ledger flags belong to the Hexis Concorde, not to FireYuca"
+  exit 1
+fi
+if [[ -n "$YUCA_BUILDERS" ]]; then yuca_check_builders "$YUCA_BUILDERS" || exit 1; fi
+if [[ -n "$YUCA_BUNDLE_STREAMS" ]]; then yuca_check_streams "$YUCA_BUNDLE_STREAMS" || exit 1; fi
 if $FD_VANILLA; then
   if [[ -n "$FD_TAG" ]]; then
     log_error "--fd-tag names a Hexis release. Vanilla Firedancer has no prebuilt releases:"
@@ -336,8 +383,8 @@ if [[ "$MODE" == "upgrade" ]]; then
     log_error "Pass either --previous or a release (--fd-tag, --fd-binary), not both"
     exit 1
   fi
-  if ! $FD_PREVIOUS && [[ -z "$FD_TAG" && -z "$FD_BINARY" ]]; then
-    log_error "upgrade needs the release to move to: --fd-tag, --fd-binary or --previous"
+  if ! $FD_PREVIOUS && ! $FD_YUCA && [[ -z "$FD_TAG" && -z "$FD_BINARY" ]]; then
+    log_error "upgrade needs the release to move to: --fd-tag, --fd-binary, --previous, or --yuca for the newest FireYuca"
     exit 1
   fi
 fi
@@ -361,7 +408,7 @@ if [[ "$MODE" == "stage" ]] || { [[ "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS; }
   # A tag is a Hexis release, downloaded with gh. Whether the Concorde's config
   # tables have to be fetched too is settled further down, once it is known
   # which Firedancer this host has.
-  if [[ -n "$FD_TAG" ]]; then
+  if [[ -n "$FD_TAG" ]] && ! $FD_YUCA; then
     command -v gh &>/dev/null || { log_error "This needs the gh CLI locally (release download and the Concorde config tables)"; exit 1; }
     gh auth status &>/dev/null || { log_error "gh is not authenticated — run 'gh auth login' with an account that can see ${HEXIS_REPO}"; exit 1; }
   fi
@@ -436,7 +483,7 @@ reboot_for_huge_pages() {
   if ! confirm "Reboot ${SOL_HOST} now?"; then
     log_warn "Not rebooted. Reboot it yourself; nothing needs to be run afterwards:"
     log_warn "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo systemctl reboot'"
-    log_warn "Or go back to Agave: $0 rollback --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+    $HAS_AGAVE && log_warn "Or go back to ${SOURCE_LABEL}: $(system_cmd "$BACK_GOAL")"
     return 1
   fi
   old_boot=$(fact boot_id)
@@ -454,7 +501,7 @@ reboot_for_huge_pages() {
   done
   if [[ -z "$new_boot" ]]; then
     log_error "${SOL_HOST} has not come back. When it does, Firedancer starts by itself. Check with:"
-    log_error "  $0 status --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+    log_error "  $(system_cmd)"
     return 1
   fi
   log_info "${SOL_HOST} is back. Waiting for firedancer.service"
@@ -466,7 +513,7 @@ reboot_for_huge_pages() {
   if [[ "$state" != "active" ]]; then
     log_error "firedancer.service is '${state:-unknown}' after the reboot. Look at:"
     log_error "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo journalctl -u firedancer -n 50'"
-    log_error "Or go back to Agave: $0 rollback --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+    $HAS_AGAVE && log_error "Or go back to ${SOURCE_LABEL}: $(system_cmd "$BACK_GOAL")"
     return 1
   fi
   log_info "firedancer.service started after the reboot"
@@ -579,8 +626,10 @@ echo "fd_release=\$(readlink ${FD_BIN} 2>/dev/null | sed -e 's|^releases/||' -e 
 echo "fd_version=\$(${FD_BIN} version 2>/dev/null | head -1)"
 echo "fd_config=\$(test -f ${FD_CONFIG} && echo yes || echo no)"
 echo "fd_arb=\$(if [ ! -r ${FD_CONFIG} ]; then echo unknown; elif grep -q '^\[arb\]' ${FD_CONFIG}; then echo yes; else echo no; fi)"
+echo "fd_yuca=\$(if [ ! -r ${FD_CONFIG} ]; then echo unknown; elif grep -q '^\[tiles\.yucacl\]' ${FD_CONFIG}; then echo yes; else echo no; fi)"
 echo "fd_signer=\$(test -e ${FD_SIGNER_PATH} && echo yes || echo no)"
 echo "vsh=\$(test -f ${VALIDATOR_SH} && echo yes || echo no)"
+echo "agave_client=\$($(fd_agave_client_cmd "${VALIDATOR_SH}"))"
 FACTSEOF
 )
 
@@ -593,19 +642,39 @@ VSH=$(probe "cat ${VALIDATOR_SH}")
 SOURCE=$(fd_detect_source "$VSH")
 case "$SOURCE" in
   hexis) SOURCE_LABEL="Hexis Agave" ;;
+  yuca)  SOURCE_LABEL="AgaveYuca" ;;
   jito)  SOURCE_LABEL="Jito" ;;
   *)     SOURCE_LABEL="plain Agave" ;;
 esac
 
-# Which Firedancer this is about. --vanilla says so outright; otherwise a
-# config already on the host with no [arb] table is a vanilla one, unless a
+# Which Firedancer this is about. --vanilla, --yuca and a release tag say so
+# outright; otherwise the config already on the host does: one with the Yuca
+# client's table is FireYuca, one with no [arb] table is vanilla, unless a
 # Hexis release was named, which is how such a host is moved to the Concorde.
+if ! $FD_YUCA && ! $FD_VANILLA && ! $FD_CONCORDE && [[ "$(fact fd_config)" == "yes" && "$(fact fd_yuca)" == "yes" && -z "$FD_TAG" \
+      && -z "$FD_SIGNER" && -z "$FD_CONCORDE_TABLES" ]] && ! $FD_GENERATE_SIGNER; then
+  FD_YUCA=true
+  log_info "${FD_CONFIG} has the Yuca client's table: this host has FireYuca, and is treated that way"
+fi
+# The Firedancer the host has now, and the one this run is about
+FD_HOST_FLAVOR=""
+if [[ "$(fact fd_config)" == "yes" ]]; then
+  if [[ "$(fact fd_arb)" == "yes" ]]; then FD_HOST_FLAVOR="concorde"
+  elif [[ "$(fact fd_yuca)" == "yes" ]]; then FD_HOST_FLAVOR="yuca"
+  elif [[ "$(fact fd_arb)" == "no" ]]; then FD_HOST_FLAVOR="vanilla"; fi
+fi
+# FireYuca is set up the way vanilla Firedancer is, with the client's table
+# added: from here on FD_VANILLA means "not the Concorde", and FD_YUCA tells
+# the two apart where they differ.
+$FD_YUCA && FD_VANILLA=true
 if ! $FD_VANILLA && ! $FD_CONCORDE && [[ "$(fact fd_config)" == "yes" && "$(fact fd_arb)" == "no" && -z "$FD_TAG" \
       && -z "$FD_SIGNER" && -z "$FD_CONCORDE_TABLES" ]] && ! $FD_GENERATE_SIGNER; then
   FD_VANILLA=true
   log_info "${FD_CONFIG} has no [arb] table: this host has vanilla Firedancer, and is treated that way"
 fi
-if $FD_VANILLA; then
+if $FD_YUCA; then
+  FD_FLAVOR_LABEL="$YUCA_FIRE_LABEL"
+elif $FD_VANILLA; then
   FD_FLAVOR_LABEL="$FD_VANILLA_LABEL"
 elif [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ -z "$FD_CONCORDE_TABLES" ]]; then
   # The Concorde's config tables are fetched with gh further down
@@ -618,12 +687,25 @@ fi
 # or not at all.
 FD_SWITCH=""
 FD_WAS_LABEL=""
-if [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ "$(fact fd_config)" == "yes" ]]; then
-  if $FD_VANILLA && [[ "$(fact fd_arb)" == "yes" ]]; then
-    FD_SWITCH="to-vanilla"; FD_WAS_LABEL="$FD_CONCORDE_LABEL"
-  elif ! $FD_VANILLA && [[ "$(fact fd_arb)" == "no" ]]; then
-    FD_SWITCH="to-concorde"; FD_WAS_LABEL="$FD_VANILLA_LABEL"
-  fi
+FD_LEAVES_HEXIS=false       # the host had the Concorde and is given another Firedancer
+FD_WANT_FLAVOR="concorde"
+if $FD_YUCA; then FD_WANT_FLAVOR="yuca"; elif $FD_VANILLA; then FD_WANT_FLAVOR="vanilla"; fi
+if [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ -n "$FD_HOST_FLAVOR" && "$FD_HOST_FLAVOR" != "$FD_WANT_FLAVOR" ]]; then
+  FD_SWITCH="to-${FD_WANT_FLAVOR}"
+  case "$FD_HOST_FLAVOR" in
+    concorde) FD_WAS_LABEL="$FD_CONCORDE_LABEL"; FD_LEAVES_HEXIS=true ;;
+    yuca)     FD_WAS_LABEL="$YUCA_FIRE_LABEL" ;;
+    *)        FD_WAS_LABEL="$FD_VANILLA_LABEL" ;;
+  esac
+fi
+# FireYuca's releases are public, so the newest is taken when none was named:
+# on a host that has no Firedancer yet, one that has another Firedancer, and
+# for an upgrade.
+if $FD_YUCA && [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ -z "$FD_TAG" && -z "$FD_BINARY" ]] \
+   && [[ -z "$(fact fd_release)" || -n "$FD_SWITCH" || "$MODE" == "upgrade" ]]; then
+  FD_TAG=$(yuca_latest_tag "$YUCA_FIRE_REPO") || { log_error "Could not read the newest release of ${YUCA_FIRE_REPO} — pass --fd-tag <tag>"; exit 1; }
+  yuca_is_fire_tag "$FD_TAG" || { log_error "The newest release of ${YUCA_FIRE_REPO} has an unexpected tag: ${FD_TAG} — pass --fd-tag <tag>"; exit 1; }
+  log_info "Newest FireYuca release: ${FD_TAG}"
 fi
 if [[ -n "$FD_SWITCH" && -z "$FD_TAG" && -z "$FD_BINARY" ]]; then
   log_error "${SOL_HOST} has ${FD_WAS_LABEL}. Moving it to ${FD_FLAVOR_LABEL} needs that binary:"
@@ -681,6 +763,14 @@ USES_JAG_SNAP=false
 [[ "$(fd_vsh_flag "$VSH" "--public-rpc-address")" == *":${JAG_SNAP_PORT}" ]] && USES_JAG_SNAP=true
 
 RUNNING="nothing"
+# A host set up for Firedancer alone has a validator.sh too: it is the record
+# of the settings its config is written from, with no Agave client behind it.
+HAS_AGAVE=true
+[[ "$(fact agave_client)" == "no" ]] && HAS_AGAVE=false
+# The system.sh goals for this host: the Firedancer this run is about, and the
+# client behind validator.sh, which is where a rollback goes.
+case "$FD_WANT_FLAVOR" in yuca) FD_GOAL="fireyuca" ;; vanilla) FD_GOAL="vanilla" ;; *) FD_GOAL="firedancer" ;; esac
+case "$SOURCE" in hexis) BACK_GOAL="hexis" ;; yuca) BACK_GOAL="agaveyuca" ;; jito) BACK_GOAL="jito" ;; *) BACK_GOAL="agave" ;; esac
 [[ "$(fact agave_active)" == "active" ]] && RUNNING="${SOURCE_LABEL} (${AGAVE_SERVICE}.service)"
 [[ "$(fact fd_active)" == "active" ]] && RUNNING="Firedancer (firedancer.service)"
 
@@ -695,7 +785,9 @@ if [[ "$MODE" == "status" ]]; then
   echo "  Agave:           ${AGAVE_SERVICE}.service $(fact agave_active) / $(fact agave_enabled)   (${SOURCE_LABEL})"
   echo "  Firedancer:      firedancer.service $(fact fd_active) / $(fact fd_enabled)"
   echo "  Staged release:  ${FD_DIR}: $(fact fd_release) $(fact fd_version)"
-  if $FD_VANILLA; then
+  if $FD_YUCA; then
+    echo "  Staged config:   $(fact fd_config) (FireYuca)   unit: $(fact fd_unit)"
+  elif $FD_VANILLA; then
     echo "  Staged config:   $(fact fd_config) (vanilla Firedancer)   unit: $(fact fd_unit)"
   else
     echo "  Staged config:   $(fact fd_config)   unit: $(fact fd_unit)   arb signer: $(fact fd_signer)"
@@ -714,7 +806,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "unit" ]]; then
   if [[ "$(fact fd_unit)" != "yes" || "$(fact fd_config)" != "yes" ]]; then
-    log_error "Firedancer is not staged on ${SOL_HOST} — run '$0 stage' first"
+    log_error "Firedancer is not staged on ${SOL_HOST}. Stage it first:  $(system_cmd "$FD_GOAL")"
     exit 1
   fi
   FD_CONFIG_TEXT=$(probe "cat ${FD_CONFIG}")
@@ -761,7 +853,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "cutover" || "$MODE" == "rollback" ]]; then
   if [[ "$(fact fd_unit)" != "yes" || "$(fact fd_config)" != "yes" ]]; then
-    log_error "Firedancer is not staged on ${SOL_HOST} — run '$0 stage' first"
+    log_error "Firedancer is not staged on ${SOL_HOST}. Stage it first:  $(system_cmd "$FD_GOAL")"
     exit 1
   fi
   FD_CONFIG_TEXT=$(probe "cat ${FD_CONFIG}")
@@ -964,7 +1056,7 @@ if ! systemctl start firedancer; then
   if journalctl -u firedancer --no-pager -n 25 | grep -q "reserve gigantic pages"; then
     exit ${EXIT_NEEDS_REBOOT}
   fi
-  echo "${AGAVE_SERVICE}.service is stopped and disabled. Fix the cause and run cutover again, or run rollback."
+  echo "${AGAVE_SERVICE}.service is stopped and disabled. Fix the cause and run the same goal again, or go back with the goal for the client it ran."
   exit 1
 fi
 echo "firedancer.service started"
@@ -988,12 +1080,23 @@ SCRIPT
     log_info ""
     log_info "The arb tiles start enabled — there is no arb-enable step on Firedancer."
   fi
+  if $FD_YUCA; then
+    log_info "Once it has caught up, check the builder sessions (both should be healthy):"
+    log_info "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo ${FD_BIN} get-yucacl --config ${FD_CONFIG}'"
+    log_info "They come up only for an identity and an address the Yuca team has listed."
+  fi
   $USES_JAG_SNAP && log_info "jag-snap is stopped and ${JAG_SNAP_PORT}/tcp is closed: this host no longer serves snapshots."
-  log_info "Back to Agave: $0 rollback --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+  $HAS_AGAVE && log_info "Back to ${SOURCE_LABEL}: $(system_cmd "$BACK_GOAL")"
   exit 0
 fi
 
 if [[ "$MODE" == "rollback" ]]; then
+  if ! $HAS_AGAVE; then
+    log_error "There is no Agave client on ${SOL_HOST} to go back to: ${VALIDATOR_SH} is only the record"
+    log_error "of the settings Firedancer was set up from. Install one beside Firedancer first:"
+    log_error "  $(system_cmd "$BACK_GOAL")"
+    exit 1
+  fi
   if [[ "$(fact agave_active)" == "active" ]]; then
     log_info "${AGAVE_SERVICE}.service is already running on ${SOL_HOST} — nothing to roll back"
     exit 0
@@ -1092,10 +1195,13 @@ fd_restart_onto() {
   # --previous swaps the binary only. After a move between the two Firedancers
   # the config changed with it, so the way back is the same move the other way.
   back_hint="$0 upgrade --previous --host ${SSH_HOST} --ssh-key ${SSH_KEY}  puts the earlier release back"
-  case "$FD_SWITCH" in
-    to-vanilla)  back_hint="Back to the Concorde: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --fd-tag <Hexis release>" ;;
-    to-concorde) back_hint="Back to vanilla Firedancer: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --vanilla --fd-binary <path>" ;;
-  esac
+  if [[ -n "$FD_SWITCH" ]]; then
+    case "$FD_HOST_FLAVOR" in
+      concorde) back_hint="Back to the Concorde: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --fd-tag <Hexis release>" ;;
+      yuca)     back_hint="Back to FireYuca: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --yuca" ;;
+      *)        back_hint="Back to vanilla Firedancer: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --vanilla --fd-binary <path>" ;;
+    esac
+  fi
   # The metrics moved with the config (the public address for Hexis, loopback
   # for vanilla), so perch is pointed at where they are now.
   [[ -n "$FD_SWITCH" ]] && perch_step=$(perch_firedancer_on_cmd "$SOL_USER" "$FD_CONFIG")
@@ -1160,21 +1266,26 @@ SCRIPT
       log_info "Then check the Control port and tell Hexis it is up:"
       log_info "  ${SSH_CMD} ${SOL_HOST} 'ss -lntp | grep ${FD_CONTROL_PORT}'"
       log_info "The arb tiles start enabled — there is no arb-enable step on Firedancer." ;;
-    to-vanilla)
-      log_info "This host no longer runs the Hexis arb: tell Hexis."
-      [[ "$(fact fd_signer)" == "yes" ]] && log_info "The arb signer is still at ${FD_SIGNER_PATH} (root only). It is reused if the host goes back to the Concorde; remove it if it will not." ;;
   esac
+  if $FD_LEAVES_HEXIS; then
+    log_info "This host no longer runs the Hexis arb: tell Hexis."
+    [[ "$(fact fd_signer)" == "yes" ]] && log_info "The arb signer is still at ${FD_SIGNER_PATH} (root only). It is reused if the host goes back to the Concorde; remove it if it will not."
+  fi
+  if $FD_YUCA; then
+    log_info "Once it has caught up, check the builder sessions (both should be healthy):"
+    log_info "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo ${FD_BIN} get-yucacl --config ${FD_CONFIG}'"
+  fi
   log_info "${back_hint}"
 }
 
 if [[ "$MODE" == "upgrade" ]]; then
   if [[ "$(fact fd_unit)" != "yes" || "$(fact fd_config)" != "yes" || -z "$(fact fd_release)" ]]; then
-    log_error "Firedancer is not installed on ${SOL_HOST} — use '$0 stage' and then 'cutover'"
+    log_error "Firedancer is not installed on ${SOL_HOST}. Stage it and cut over with:  $(system_cmd "$FD_GOAL")"
     exit 1
   fi
   if [[ "$(fact fd_enabled)" != "enabled" ]]; then
     log_error "Firedancer is staged on ${SOL_HOST} but ${RUNNING} is what runs there."
-    log_error "  upgrade is for a host already on Firedancer. To stage a newer release: '$0 stage --fd-tag ...'"
+    log_error "  upgrade is for a host already on Firedancer. To stage a newer release:  $(system_cmd "$FD_GOAL") --tag <tag>"
     exit 1
   fi
   OLD_RELEASE="$(fact fd_release)"
@@ -1234,14 +1345,15 @@ fi
 # --- Hardware and OS -------------------------------------------------------
 log_info "Host: $(fact model), $(fact mem_gib) GiB RAM, glibc $(fact glibc)"
 
-if $FD_VANILLA; then
+if $FD_VANILLA && ! $FD_YUCA; then
   # Built by the operator: whether it runs here is found out when it is run,
   # right after the upload and before anything else is changed.
   log_info "Build: vanilla Firedancer${FD_BINARY:+, from ${FD_BINARY}}"
 else
+  # The Concorde and FireYuca name their builds alike: generic AVX2, zen4, zen5
   if [[ -z "$FD_ASSET" ]]; then
     FD_ASSET=$(fd_pick_asset "$(fact vendor)" "$(fact family)" "$(fact flags)") || {
-      log_error "This CPU has no AVX2 — no Hexis Firedancer build runs on it"
+      log_error "This CPU has no AVX2 — no released Firedancer build runs on it"
       exit 1
     }
   fi
@@ -1376,6 +1488,38 @@ if [[ -z "$FDC_METRICS_ADDR" ]]; then
   exit 1
 fi
 
+# --- The Yuca client (FireYuca) ----------------------------------------------
+FDC_YUCA_BUILDERS=""
+FDC_YUCA_STREAMS=""
+if $FD_YUCA; then
+  YUCA_FROM="given"
+  FDC_YUCA_BUILDERS="$YUCA_BUILDERS"
+  FDC_YUCA_STREAMS="$YUCA_BUNDLE_STREAMS"
+  if [[ "$(fact fd_yuca)" == "yes" ]]; then
+    YUCA_CFG_NOW=$(probe "cat ${FD_CONFIG}")
+    if [[ -z "$FDC_YUCA_BUILDERS" ]]; then
+      FDC_YUCA_BUILDERS=$(yuca_cfg_builders "$YUCA_CFG_NOW")
+      YUCA_FROM="carried over from ${FD_CONFIG}"
+    fi
+    [[ -z "$FDC_YUCA_STREAMS" ]] && FDC_YUCA_STREAMS=$(yuca_cfg_streams "$YUCA_CFG_NOW")
+  fi
+  if [[ -z "$FDC_YUCA_BUILDERS" && "$SOURCE" == "yuca" ]]; then
+    FDC_YUCA_BUILDERS=$(fd_vsh_flag "$VSH" "--yuca-builders")
+    YUCA_FROM="carried over from ${VALIDATOR_SH}"
+    if [[ -z "$FDC_YUCA_STREAMS" ]]; then
+      FDC_YUCA_STREAMS=$(fd_vsh_flag "$VSH" "--yuca-bundle-streams")
+      [[ "$FDC_YUCA_STREAMS" =~ ^[1-4]$ ]] || FDC_YUCA_STREAMS=""
+    fi
+  fi
+  if [[ -z "$FDC_YUCA_BUILDERS" ]]; then
+    log_error "FireYuca needs its builders: pass --yuca-builders <host:port>[,<host:port>], primary first"
+    log_error "  The Yuca team gives them once it has listed this validator's identities and address:"
+    while IFS= read -r line; do log_error "  ${line}"; done < <(yuca_tell_team "" "" "$(fact ip)" | tail -n +2)
+    exit 1
+  fi
+  yuca_check_builders "$FDC_YUCA_BUILDERS" || exit 1
+fi
+
 # --- Arb signer and token ledgers --------------------------------------------
 ARB_CONFIG_PATH=""
 ARB_CONFIG_TEXT=""
@@ -1447,7 +1591,12 @@ if [[ "$MODE" == "upgrade" ]]; then
     log_info "Plan for ${SOL_HOST} (Firedancer ${OLD_RELEASE} -> ${FD_TAG:-$(basename "$FD_BINARY")}; settings from ${VALIDATOR_SH}):"
   fi
 else
-  log_info "Plan for ${SOL_HOST} (${SOURCE_LABEL} -> $($FD_VANILLA && echo "$FD_VANILLA_LABEL" || echo "Firedancer with the Concorde")):"
+  FD_PLAN_TO=$(if $FD_YUCA; then echo "FireYuca"; elif $FD_VANILLA; then echo "$FD_VANILLA_LABEL"; else echo "Firedancer with the Concorde"; fi)
+  if $HAS_AGAVE; then
+    log_info "Plan for ${SOL_HOST} (${SOURCE_LABEL} -> ${FD_PLAN_TO}):"
+  else
+    log_info "Plan for ${SOL_HOST} (new install of ${FD_PLAN_TO}; this becomes ${FD_CONFIG}):"
+  fi
 fi
 log_info "  Identity:       ${IDENTITY_LABEL}"
 log_info "  Vote account:   ${FDC_VOTE_ACCOUNT:-none}"
@@ -1467,14 +1616,25 @@ else
 fi
 log_info "  Leader shreds:  ${FDC_SHRED_DESTS:-none}"
 if [[ -n "$FDC_SNAPSHOT_ALLOW_LIST" ]]; then
-  log_info "  Snapshots from: the ${KNOWN_COUNT} known validators in ${VALIDATOR_SH}"
+  if $HAS_AGAVE; then
+    log_info "  Snapshots from: the ${KNOWN_COUNT} known validators in ${VALIDATOR_SH}"
+  else
+    log_info "  Snapshots from: the ${KNOWN_COUNT} known validators"
+  fi
 else
   log_info "  Snapshots from: any gossip peer (Firedancer's default)"
 fi
 if $FD_VANILLA; then
   log_info "  Metrics:        ${FDC_METRICS_ADDR}:${FD_METRICS_PORT}  (no firewall rule is added for it)"
-  log_info "  Arb:            none — vanilla Firedancer. No signer, no Control port"
-  if [[ "$FD_SWITCH" == "to-vanilla" ]]; then
+  if $FD_YUCA; then
+    log_info "  Yuca builders:  ${FDC_YUCA_BUILDERS//,/, then }  (${YUCA_FROM}; outbound TCP only)"
+    log_info "  Bundle streams: ${FDC_YUCA_STREAMS:-left to the build default}"
+    [[ -z "$FDC_BUNDLE_URL" ]] && log_warn "                  With no Block Engine the builder builds from its own TPU only: no bundles, no tips"
+    log_info "  Arb:            none — FireYuca has no Hexis arb. No signer, no Control port"
+  else
+    log_info "  Arb:            none — vanilla Firedancer. No signer, no Control port"
+  fi
+  if $FD_LEAVES_HEXIS; then
     if [[ "$SOURCE" == "hexis" ]]; then
       log_info "  Firewall:       the rule letting Hexis read the metrics is removed. Control port ${FD_CONTROL_PORT} stays"
       log_info "                  open to Hexis: the Hexis Agave client behind Firedancer uses it too"
@@ -1536,7 +1696,11 @@ trap cleanup EXIT
 if [[ -n "$FD_TAG" ]]; then
   log_info "Downloading ${FD_ASSET} from ${FD_TAG}"
   DL_DIR=$(mktemp -d)
-  FD_BINARY=$(fd_download "$FD_TAG" "$FD_ASSET" "$DL_DIR") || exit 1
+  if $FD_YUCA; then
+    FD_BINARY=$(yuca_download "$YUCA_FIRE_REPO" "$FD_TAG" "$FD_ASSET" "$DL_DIR") || exit 1
+  else
+    FD_BINARY=$(fd_download "$FD_TAG" "$FD_ASSET" "$DL_DIR") || exit 1
+  fi
 fi
 
 # put_binary_back — after a release was staged and what follows did not go
@@ -1574,7 +1738,7 @@ if [[ -n "$FD_BINARY" ]]; then
       exit 1
     fi
     while IFS= read -r line; do log_error "  host says: ${line}"; done <<< "$WHY"
-    if $FD_VANILLA; then
+    if $FD_VANILLA && ! $FD_YUCA; then
       log_error "  (an Illegal instruction means it was built for a newer CPU than this host's: build it here, or with MACHINE=linux_gcc_x86_64)"
     else
       log_error "  (an Illegal instruction means the build is for a newer CPU — try --fd-asset firedancer-linux-amd64)"
@@ -1724,7 +1888,7 @@ for port in $FD_P2P_UDP_PORTS; do
   UFW_RULES+="ufw allow ${port}/udp >/dev/null
 "
 done
-if [[ "$FD_SWITCH" == "to-vanilla" ]]; then
+if $FD_LEAVES_HEXIS; then
   # What staging the Concorde opened to Hexis. The Control rules stay when the
   # Agave client behind Firedancer is the Hexis one: its Control is that port.
   UFW_RULES+="ufw delete allow from ${FD_METRICS_ALLOW} to any port ${FD_METRICS_PORT} proto tcp >/dev/null 2>&1 || true
@@ -1777,7 +1941,11 @@ fi
 
 echo ""
 log_info "============================================"
-log_info "stage complete — ${RUNNING} is still what runs on ${SOL_HOST}"
+if [[ "$RUNNING" == "nothing" ]]; then
+  log_info "stage complete — no validator is running on ${SOL_HOST} yet"
+else
+  log_info "stage complete — ${RUNNING} is still what runs on ${SOL_HOST}"
+fi
 log_info "============================================"
 log_info "Staged:  ${FD_BIN} -> $(probe "readlink ${FD_BIN}")"
 if $FD_VANILLA; then
@@ -1787,7 +1955,19 @@ else
 fi
 log_info ""
 [[ -n "${HUGE_PAGE_OUTLOOK:-}" ]] && log_info "Huge pages: ${HUGE_PAGE_OUTLOOK}"
+if $FD_YUCA; then
+  # The pubkeys are worked out on the host; nothing but letters and digits is shown
+  YUCA_KEYS=$(probe "$(fd_key_info_cmd "/home/${SOL_USER}/staked_identity.json" "/home/${SOL_USER}/unstaked_identity.json")")
+  YUCA_STAKED=$(grep -m1 -F "/home/${SOL_USER}/staked_identity.json|" <<<"$YUCA_KEYS" | cut -d'|' -f3 || true)
+  YUCA_STANDBY=$(grep -m1 -F "/home/${SOL_USER}/unstaked_identity.json|" <<<"$YUCA_KEYS" | cut -d'|' -f3 || true)
+  [[ "$YUCA_STAKED" =~ ^[A-Za-z0-9]{32,44}$ ]] || YUCA_STAKED=""
+  [[ "$YUCA_STANDBY" =~ ^[A-Za-z0-9]{32,44}$ ]] || YUCA_STANDBY=""
+  while IFS= read -r line; do log_info "$line"; done < <(yuca_tell_team "$YUCA_STAKED" "$YUCA_STANDBY" "$(fact ip)")
+  log_info ""
+fi
 log_info "Nothing was stopped or started. When you are ready:"
-log_info "  $0 cutover --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
-log_info "and to go back to Agave afterwards:"
-log_info "  $0 rollback --host ${SSH_HOST} --ssh-key ${SSH_KEY}"
+log_info "  $(system_cmd "$FD_GOAL")"
+if $HAS_AGAVE; then
+  log_info "and to go back to ${SOURCE_LABEL} afterwards:"
+  log_info "  $(system_cmd "$BACK_GOAL")"
+fi
