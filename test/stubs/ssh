@@ -31,7 +31,16 @@ fi
 
 # A host that cannot be reached: every connection fails the way ssh does, with
 # $STUB_SSH_FAIL on stderr
-if [[ -n "${STUB_SSH_FAIL:-}" ]]; then
+#
+# With $STUB_SSH_KEY_FILE set, a password login (PubkeyAuthentication=no) works
+# and keeps what it was sent there, the key being added; once that file has
+# something in it, the key is accepted and connections stop failing.
+if [[ -n "${STUB_SSH_KEY_FILE:-}" && "$args" == *"PubkeyAuthentication=no"* ]]; then
+  [[ "${STUB_SSH_PASSWORD:-ok}" == "ok" ]] || { printf 'Permission denied, please try again.\n' >&2; exit 255; }
+  cat > "$STUB_SSH_KEY_FILE"
+  exit 0
+fi
+if [[ -n "${STUB_SSH_FAIL:-}" && ! -s "${STUB_SSH_KEY_FILE:-/nonexistent}" ]]; then
   printf '%s\n' "$STUB_SSH_FAIL" >&2
   exit 255
 fi

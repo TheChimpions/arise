@@ -15,7 +15,7 @@ client, a public release), has its own page: [yuca.md](yuca.md). The other two:
 and `firedancer.service` runs the binary and the config in `/home/sol/firedancer`, which
 the validator user owns. Anyone who can log in as `sol` can replace either and has root at
 the next start. Guard that SSH key the way you guard the admin's. See the
-[security model](../README.md#security-model).
+[security model](security-model.md).
 
 ## Vanilla Firedancer
 
@@ -109,7 +109,7 @@ scripts on a real host: stage it and read the plan on a testnet or spare machine
     --client firedancer --fd-tag '<tag>'
 ```
 
-`arise.sh` provisions the host and writes `validator.sh` as the record of the validator's settings (identity, vote account, entrypoints, Block Engine, shred receivers), leaves `sol.service` disabled, then runs `reawaken.sh stage` for you — the same staging a migrated host gets. Staging starts nothing. Start it with `./reawaken.sh cutover --host <host> --ssh-key <key>`: with nothing running there is nothing to stop, so it checks the config, asks once and starts `firedancer.service`. Pass `--hexis-signer <signing_key.json>` to use the arb signer Hexis issued; otherwise one is generated. There is no Agave client on such a host, so `reawaken.sh rollback` has nothing to go back to until you install one beside Firedancer — see [Changing client](../README.md#changing-client-on-a-host-that-already-runs-one).
+`arise.sh` provisions the host and writes `validator.sh` as the record of the validator's settings (identity, vote account, entrypoints, Block Engine, shred receivers), leaves `sol.service` disabled, then runs `reawaken.sh stage` for you — the same staging a migrated host gets. Staging starts nothing. Start it by running the same goal again (`./system.sh firedancer --host <host> --ssh-key <key>`): with nothing running there is nothing to stop, so it checks the config, asks once and starts `firedancer.service`. Pass `--hexis-signer <signing_key.json>` to use the arb signer Hexis issued; otherwise one is generated. There is no Agave client on such a host, so there is nothing to roll back to until you install one beside Firedancer — see [Changing client](arise.md#changing-client-on-a-host-that-already-runs-one).
 
 ## Moving to Firedancer (`reawaken.sh`)
 
@@ -283,8 +283,8 @@ Firedancer fills it in.
 ## Swapping the staked identity
 
 `arise.sh` starts a validator on an unstaked identity (`identity.json` is a symlink to
-`unstaked_identity.json`); see [Swapping to staked identity](../README.md#swapping-to-staked-identity)
-in the README. With Firedancer on either side the steps are the same three (step down,
+`unstaked_identity.json`); see [exchange.md](exchange.md). With Firedancer on either side the
+steps are the same three (step down,
 carry the vote history, step up) but the commands differ. `exchange.sh` runs them for any
 pairing, two Firedancer hosts included (the one holding the identity then needs Firedancer
 26.11 or newer, for its `wait` command). By hand they are as below.

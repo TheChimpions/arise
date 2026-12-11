@@ -3132,6 +3132,53 @@ group "system.sh"
   assert_contains "$out" "Nothing was changed."
   assert_not_contains "$out" "Running:"
 
+  # --- a new server that does not know the key yet --------------------------
+  # pw_sys <answers> <system.sh arguments...>: root takes a password there
+  pw_sys() { local answers="$1"; shift; printf '%b' "$answers" | HEXIS_ASSUME_TTY=1 STUB_SSH_FAIL='root@1.2.3.4: Permission denied (publickey,password).' STUB_SSH_KEY_FILE="$WORK/added-key" STUB_LOG="$WORK/pw.log" system "$@" 2>&1; }
+  new_args=(-- --identity "$WORK/id.json" --vote-account "$NEW_PK" --network testnet)
+  ssh-keygen -q -t ed25519 -N '' -f "$WORK/newkey" </dev/null
+  nk=(--host 1.2.3.4 --ssh-key "$WORK/newkey")
+
+  it "a server that takes a password is offered the key, and a no changes nothing"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(pw_sys "n\n" jito "${nk[@]}" "${new_args[@]}")"
+  assert_contains "$out" "does not accept $WORK/newkey, but it takes a password"
+  assert_contains "$out" "Nothing was changed"
+  assert_not_contains "$out" "Running: ./arise.sh"
+  assert_not_contains "$(cat "$WORK/pw.log")" "PubkeyAuthentication=no"
+
+  it "a yes adds the public key with one password login, then sets the server up"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" --dry-run || true)"
+  assert_not_contains "$out" "takes a password"
+  out="$(pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" || true)"
+  assert_eq "$(cat "$WORK/added-key")" "$(awk '{print $1" "$2}' "$WORK/newkey.pub")"
+  assert_contains "$(grep -c 'PubkeyAuthentication=no' "$WORK/pw.log")" "1"
+  assert_contains "$(grep 'PubkeyAuthentication=no' "$WORK/pw.log")" "NumberOfPasswordPrompts=1"
+  assert_contains "$(grep 'PubkeyAuthentication=no' "$WORK/pw.log")" "root@1.2.3.4"
+  assert_contains "$out" "now accepts $WORK/newkey"
+  assert_contains "$out" "Running: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/newkey --client jito"
+
+  it "the key goes to the login named with --root-user"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" --root-user ubuntu || true)"
+  assert_contains "$(grep 'PubkeyAuthentication=no' "$WORK/pw.log")" "ubuntu@1.2.3.4"
+
+  it "a refused password stops there, with nothing run"
+  rm -f "$WORK/added-key"; : > "$WORK/pw.log"
+  out="$(STUB_SSH_PASSWORD=wrong pw_sys "y\n" jito "${nk[@]}" "${new_args[@]}" || true)"
+  assert_contains "$out" "The key was not added"
+  assert_not_contains "$out" "Running: ./arise.sh"
+
+  it "a server that takes no password is not offered it, and --print never is"
+  out="$(new_sys "" jito "${nk[@]}" "${new_args[@]}" || true)"
+  assert_contains "$out" "the server takes no passwords"
+  assert_not_contains "$out" "Add this key"
+  rm -f "$WORK/added-key"
+  out="$(pw_sys "y\n" jito "${nk[@]}" --print "${new_args[@]}")"
+  assert_contains "$out" "Would run: ./arise.sh"
+  assert_not_contains "$out" "Add this key"
+
   it "a yes runs arise.sh with them"
   out="$(new_sys "$WORK/id.json\n$NEW_PK\ntestnet\nubuntu\ny\n" agave "${st[@]}" -- --dry-run || true)"
   assert_contains "$out" "Running: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client agave --dry-run --identity $WORK/id.json --vote-account $NEW_PK --network testnet --root-user ubuntu"

@@ -1038,6 +1038,48 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
         ;;
     esac
   fi
+  # A server that does not know this key yet. If it takes a password, the key
+  # can be added from here: ssh itself asks for the password, once, so a wrong
+  # one is a single failed login and nothing typed passes through this script.
+  if [[ "$STATE" == "unreachable" ]] && ! $PRINT_ONLY && ! pass_has --dry-run && hexis_can_prompt \
+     && [[ "$GOAL" =~ ^(jito|agave|firedancer|agaveyuca|fireyuca)$ ]] && pass_has --identity && pass_has --vote-account; then
+    KEY_USER="$(pass_value --root-user || true)"; KEY_USER="${KEY_USER:-root}"
+    KEY_ERR=""
+    if ! KEY_ERR=$(ssh "${SSH_OPTS[@]}" "${KEY_USER}@${SSH_HOST}" true 2>&1 </dev/null) \
+       && [[ "$KEY_ERR" =~ Permission\ denied\ \(([a-z,-]+)\) ]]; then
+      if [[ ",${BASH_REMATCH[1]}," == *,password,* || ",${BASH_REMATCH[1]}," == *,keyboard-interactive,* ]]; then
+        KEY_PUB=$(ssh-keygen -y -f "$SSH_KEY" 2>/dev/null | awk '{print $1" "$2}') || KEY_PUB=""
+        if [[ -z "$KEY_PUB" ]]; then
+          log_error "Could not read the public key of ${SSH_KEY}."
+          exit 1
+        fi
+        log_warn "${KEY_USER}@${SSH_HOST} does not accept ${SSH_KEY}, but it takes a password."
+        IFS= read -rp "  Add this key to ${KEY_USER} there now? ssh asks for ${KEY_USER}'s password once. [y/N]: " answer || answer=""
+        echo ""
+        if [[ "$answer" != "y" && "$answer" != "Y" && "$answer" != "yes" ]]; then
+          log_info "Nothing was changed. Add the key to ${KEY_USER}'s authorized_keys (your provider's panel can), then run this again."
+          exit 0
+        fi
+        # The options given first win, so these replace the key-only ones above
+        if ! printf '%s\n' "$KEY_PUB" | ssh -o BatchMode=no -o PubkeyAuthentication=no -o PasswordAuthentication=yes \
+             -o KbdInteractiveAuthentication=yes -o PreferredAuthentications=password,keyboard-interactive \
+             -o NumberOfPasswordPrompts=1 "${SSH_OPTS[@]}" "${KEY_USER}@${SSH_HOST}" \
+             'umask 077; mkdir -p ~/.ssh && IFS= read -r k && { grep -qxF "$k" ~/.ssh/authorized_keys 2>/dev/null || printf "%s\n" "$k" >> ~/.ssh/authorized_keys; }'; then
+          log_error "The key was not added: the password was refused, or the login failed. Nothing was changed."
+          log_error "A failed password counts towards a fail2ban ban, so check it before trying again."
+          exit 1
+        fi
+        if ! ssh "${SSH_OPTS[@]}" "${KEY_USER}@${SSH_HOST}" true </dev/null 2>/dev/null; then
+          log_error "The key was added, but ${KEY_USER}@${SSH_HOST} still refuses it."
+          exit 1
+        fi
+        log_info "${KEY_USER}@${SSH_HOST} now accepts ${SSH_KEY}. The setup turns password logins off."
+      else
+        log_warn "${KEY_USER}@${SSH_HOST} does not accept ${SSH_KEY}, and the server takes no passwords:"
+        log_warn "add the key to ${KEY_USER}'s authorized_keys through your provider's panel or console first."
+      fi
+    fi
+  fi
   case "$GOAL" in
     jito|agave|firedancer|agaveyuca|fireyuca)
       if pass_has --identity && pass_has --vote-account; then
