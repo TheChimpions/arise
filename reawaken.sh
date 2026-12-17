@@ -750,6 +750,8 @@ IDENTITY_PUBKEY=$(grep -m1 -F "${AGAVE_IDENTITY}|" <<<"$KEY_INFO" | cut -d'|' -f
 
 # The binary systemd is running right now, for admin-RPC calls against it
 AGAVE_EXEC=$(grep -m1 -E '^[[:space:]]*exec[[:space:]]' <<<"$VSH" | awk '{print $2}' || true)
+# It comes from a file on the host and goes into a command run there
+[[ "$AGAVE_EXEC" =~ ^[A-Za-z0-9._/+-]+$ ]] || AGAVE_EXEC=""
 if [[ -n "$AGAVE_EXEC" && "$AGAVE_EXEC" != /* ]]; then
   AGAVE_EXEC=$(probe "p=\$(grep -m1 '^PATH=' ${VALIDATOR_SH} | sed 's/^PATH=//'); PATH=\"\${p:-\$PATH}\" command -v ${AGAVE_EXEC} || true")
 fi
@@ -978,8 +980,11 @@ set -e
 # nothing about an Agave validator started some other way: under another unit,
 # or by hand. Starting Firedancer beside one would put two validators on one
 # identity, so this stops here, before anything has been changed.
+# (pgrep -x compares the 15 characters the kernel keeps of a process name,
+# which is all of "agave-validator" and all but the last of "solana-validator".)
+command -v pgrep >/dev/null || { echo "pgrep is missing: cannot tell whether another validator is running. Nothing has been changed."; exit 1; }
 other_validators=""
-for pid in \$(pgrep -x 'agave-validator|solana-validator' 2>/dev/null); do
+for pid in \$(pgrep -x 'agave-validator|solana-validato' 2>/dev/null); do
   case "\$(cat /proc/\$pid/cgroup 2>/dev/null)" in
     */${AGAVE_SERVICE}.service*) ;;
     *) other_validators="\$other_validators \$pid" ;;
@@ -1134,6 +1139,13 @@ ${WAIT_STEP}
 $(perch_maint_cmd "$SOL_USER" "$PERCH_DEADLINE_FIREDANCER" root)
 systemctl stop firedancer || true
 systemctl disable firedancer >/dev/null 2>&1 || true
+# Agave is about to start on the same identity: not beside a Firedancer that
+# did not stop, or one that was started outside the unit.
+if systemctl is-active --quiet firedancer || pgrep -x 'firedancer|fdctl' >/dev/null 2>&1; then
+  echo "Firedancer is still running after the stop (systemctl status firedancer; pgrep -a firedancer)."
+  echo "${AGAVE_SERVICE}.service was not started: two validators would run one identity. Stop it, then run this again."
+  exit 1
+fi
 echo "firedancer.service stopped and disabled"
 
 # Agave needs the memory Firedancer reserved as huge pages
@@ -1482,6 +1494,8 @@ if $FD_VANILLA; then
   FDC_METRICS_ADDR="${FD_METRICS_ADDR:-127.0.0.1}"
 else
   FDC_METRICS_ADDR="${FD_METRICS_ADDR:-$(fact ip)}"
+  # The host's own answer, on its way into config.toml
+  [[ -n "$FD_METRICS_ADDR" || "$FDC_METRICS_ADDR" =~ ^[0-9.]{7,15}$ ]] || FDC_METRICS_ADDR=""
 fi
 if [[ -z "$FDC_METRICS_ADDR" ]]; then
   log_error "Could not work out this host's IPv4 — pass --metrics-address"
@@ -1539,6 +1553,11 @@ elif [[ "$(fact fd_signer)" == "yes" ]]; then
   SIGNER_FROM="keep"
 elif [[ -n "$ARB_CONFIG_TEXT" ]]; then
   SIGNER_FROM=$(fd_toml_get "$ARB_CONFIG_TEXT" "signer_path")
+  # Read from a file the validator user owns, and handed to root's install
+  if [[ -n "$SIGNER_FROM" && ! "$SIGNER_FROM" =~ $RE_PATH ]]; then
+    log_error "signer_path in the arb config on ${SOL_HOST} is not a plain absolute path — pass --hexis-signer <signing_key.json>"
+    exit 1
+  fi
 fi
 if [[ -z "$SIGNER_FROM" ]]; then
   log_error "No arb signer: ${SOURCE_LABEL} has none to reuse. Pass --hexis-signer <signing_key.json>,"
@@ -1785,7 +1804,7 @@ case "$SIGNER_FROM" in
   upload)   SIGNER_STEP="install -o root -g root -m 0600 ${FD_SIGNER_PATH}.incoming ${FD_SIGNER_PATH} && rm -f ${FD_SIGNER_PATH}.incoming" ;;
   generate) SIGNER_STEP="test -e ${FD_SIGNER_PATH} || ${FD_BIN} keys new ${FD_SIGNER_PATH}; chown root:root ${FD_SIGNER_PATH}; chmod 0600 ${FD_SIGNER_PATH}" ;;
   keep)     SIGNER_STEP="true" ;;
-  *)        SIGNER_STEP="install -o root -g root -m 0600 ${SIGNER_FROM} ${FD_SIGNER_PATH}" ;;
+  *)        SIGNER_STEP="install -o root -g root -m 0600 -- ${SIGNER_FROM} ${FD_SIGNER_PATH}" ;;
 esac
 
 SIGNER_REPORT="echo \"arb signer: \$(${FD_BIN} keys pubkey ${FD_SIGNER_PATH} 2>/dev/null || echo unreadable)\""
@@ -1827,6 +1846,9 @@ while IFS= read -r line; do log_info "  $(sed -E 's/^ +//; s/ +/ /g' <<<"$line")
 HUGE_PAGE_OUTLOOK=$(huge_page_outlook "$(required_gigantic_pages "$CHECK")")
 LOCKED_GIB=$(grep -m1 "Total Memory Locked" <<<"$CHECK" | grep -oE '[0-9]+ GiB' | head -1 | grep -oE '[0-9]+' || true)
 MEM_GIB=$(fact mem_gib)
+# Read from the host and used in arithmetic below, where bash would evaluate
+# anything that is not a number
+[[ "$MEM_GIB" =~ ^[0-9]{1,6}$ ]] || MEM_GIB=""
 if [[ -n "$LOCKED_GIB" && -n "$MEM_GIB" ]]; then
   if (( LOCKED_GIB + 16 > MEM_GIB )); then
     log_error "Firedancer locks ${LOCKED_GIB} GiB and this host has ${MEM_GIB} GiB — it will not start"

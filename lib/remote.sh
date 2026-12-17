@@ -62,9 +62,15 @@ remote_init() {
   local host_key_check="accept-new"
   if [[ -n "${HOST_KEY_FP:-}" ]]; then
     pin_host_key "$SSH_HOST" "$HOST_KEY_FP" || exit 1
-    host_key_check="yes"
   fi
-  SSH_OPTS=(
+  SSH_OPTS=()
+  # A host whose key was pinned, here or by the script that ran this one, is
+  # reached with that key and no other.
+  if [[ "${ARISE_PINNED_HOST:-}" == "$SSH_HOST" && -f "${ARISE_PINNED_FILE:-}" ]]; then
+    host_key_check="yes"
+    pinned_host_opts
+  fi
+  SSH_OPTS+=(
     -o "StrictHostKeyChecking=${host_key_check}"
     -o ConnectTimeout=10
     -o IdentitiesOnly=yes
@@ -96,6 +102,12 @@ remote_init() {
 # that question is not trusted: a key is only added when it has the fingerprint.
 # Returns 1, having connected to nothing else, when no key matches.
 # KNOWN_HOSTS_FILE names a file other than ~/.ssh/known_hosts.
+#
+# The matching key is also written, alone, to a file of its own beside
+# known_hosts (arise-pinned/<host>), and ARISE_PINNED_HOST / ARISE_PINNED_FILE
+# are exported. pinned_host_opts makes ssh read only that file, so another key
+# known_hosts holds for the host, such as one an earlier unchecked connection
+# accepted, is not accepted now.
 # resolve_host_alias — let --host name an entry in the operator's SSH config.
 #
 # When SSH_HOST is a Host alias there (ssh -G gives it a different HostName),
@@ -201,6 +213,24 @@ host_key_known() {
   [[ -f "$file" ]] && ssh-keygen -F "$1" -f "$file" >/dev/null 2>&1
 }
 
+# pinned_host_opts — the ssh options that hold a connection to the pinned key.
+# ssh takes the first value it is given for an option, so these go first.
+pinned_host_opts() {
+  SSH_OPTS+=(
+    -o "UserKnownHostsFile=${ARISE_PINNED_FILE}"
+    -o GlobalKnownHostsFile=/dev/null
+    -o UpdateHostKeys=no
+  )
+}
+
+# keep_pinned_key <host> <known_hosts line> — see pin_host_key
+keep_pinned_key() {
+  local dir
+  dir="$(dirname "${KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}")/arise-pinned"
+  (umask 077; mkdir -p "$dir" && printf '%s\n' "$2" > "${dir}/$1") || return 1
+  export ARISE_PINNED_HOST="$1" ARISE_PINNED_FILE="${dir}/$1"
+}
+
 RE_HOST_KEY_FP='^SHA256:[A-Za-z0-9+/]{43}$'
 pin_host_key() {
   local host="$1" want="${2%=}" file="${KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}"
@@ -213,7 +243,7 @@ pin_host_key() {
     while IFS= read -r line; do
       [[ -z "$line" || "$line" == \#* ]] && continue
       fp=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
-      [[ "$fp" == "$want" ]] && return 0
+      if [[ "$fp" == "$want" ]]; then keep_pinned_key "$host" "$line"; return; fi
     done < <(ssh-keygen -F "$host" -f "$file" 2>/dev/null)
   fi
   while IFS= read -r line; do
@@ -224,7 +254,8 @@ pin_host_key() {
       mkdir -p "$(dirname "$file")"
       printf '%s\n' "$line" >> "$file"
       log_info "Host key of ${host} matches ${want} — added to ${file}"
-      return 0
+      keep_pinned_key "$host" "$line"
+      return
     fi
     seen+="${seen:+, }${fp}"
   done < <(ssh-keyscan -T 10 "$host" 2>/dev/null)

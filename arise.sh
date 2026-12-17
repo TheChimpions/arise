@@ -964,15 +964,22 @@ else
   echo "User $SOL_USER already exists"
 fi
 
+# The key is added as the user, not as root: the home is that user's, and root
+# writing or changing an owner there would follow a link the user put in its
+# place, to any file on the system.
 SOL_HOME=$(getent passwd "$SOL_USER" | cut -d: -f6)
-install -d -m 700 -o "$SOL_USER" -g "$SOL_USER" "$SOL_HOME/.ssh"
-touch "$SOL_HOME/.ssh/authorized_keys"
-if ! grep -qF "$SSH_PUBKEY" "$SOL_HOME/.ssh/authorized_keys"; then
-  echo "$SSH_PUBKEY" >> "$SOL_HOME/.ssh/authorized_keys"
-  echo "Added SSH public key for $SOL_USER"
-fi
-chmod 600 "$SOL_HOME/.ssh/authorized_keys"
-chown "$SOL_USER:$SOL_USER" "$SOL_HOME/.ssh/authorized_keys"
+runuser -u "$SOL_USER" -- env HOME="$SOL_HOME" SSH_PUBKEY="$SSH_PUBKEY" sh -c '
+  set -e
+  umask 077
+  mkdir -p "$HOME/.ssh"
+  chmod 700 "$HOME/.ssh"
+  touch "$HOME/.ssh/authorized_keys"
+  if ! grep -qF "$SSH_PUBKEY" "$HOME/.ssh/authorized_keys"; then
+    printf "%s\n" "$SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
+    echo "Added SSH public key for $(id -un)"
+  fi
+  chmod 600 "$HOME/.ssh/authorized_keys"
+'
 
 # The account that runs the validator must not be able to become root.
 # Older versions of this script gave sol sudo and docker access — revoke both.
@@ -988,7 +995,15 @@ for grp in sudo admin docker lxd; do
 done
 # sol logs in by SSH key only; it has no use for a password.
 passwd -l "$SOL_USER" >/dev/null
-echo "Service user $SOL_USER ready (no sudo, password locked)"
+# What was removed above is where older versions of this script put it. A rule
+# somewhere else (the main sudoers file, a cloud image's drop-in) is not
+# removed here, and is not passed over in silence either.
+if sudo -l -U "$SOL_USER" 2>/dev/null | grep -q 'may run the following'; then
+  echo "ARISE-WARN: $SOL_USER, the user the validator runs as, can still run commands through sudo ('sudo -l -U $SOL_USER' lists them). This script did not put that rule there and has not removed it: take it out of /etc/sudoers or /etc/sudoers.d."
+  echo "Service user $SOL_USER ready (password locked; a sudo rule remains, see the warning)"
+else
+  echo "Service user $SOL_USER ready (no sudo, password locked)"
+fi
 SCRIPT
 } | root_script
 
@@ -1585,8 +1600,13 @@ for dev in /dev/nvme*n1; do
   if findmnt -n -S "$dev" >/dev/null 2>&1; then continue; fi
   if grep -q "^$dev " /proc/swaps; then continue; fi
   # Any on-disk signature at all means the drive is not blank
-  if [ -n "$(wipefs -n "$dev" 2>/dev/null)" ]; then continue; fi
-  if [ -n "$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)" ]; then continue; fi
+  # A drive that cannot be read is not called blank
+  sig=$(wipefs -n "$dev" 2>/dev/null) || continue
+  if [ -n "$sig" ]; then continue; fi
+  # blkid exits 2 when it finds nothing; anything else is a signature or a failure
+  blkid_rc=0
+  blkid -p -o value -s TYPE "$dev" >/dev/null 2>&1 || blkid_rc=$?
+  if [ "$blkid_rc" -ne 2 ]; then continue; fi
 
   size_bytes=$(blockdev --getsize64 "$dev")
   echo "DISK|$dev|$size_bytes"
@@ -2110,8 +2130,14 @@ if $DRY_RUN; then
   echo "[DRY RUN] copy $IDENTITY_FILE -> $SOL_HOST:${SOL_HOME}/staked_identity.json (mode 600, checksum verified)"
 else
   LOCAL_SUM=$(sha256_local "$IDENTITY_FILE")
-  if remote "test -f ${SOL_HOME}/staked_identity.json"; then
+  # Asked so that a connection that fails is not read as "no file there": an
+  # identity already on the server is never replaced.
+  HAS_STAKED=0
+  remote "test -e ${SOL_HOME}/staked_identity.json" || HAS_STAKED=$?
+  if [[ $HAS_STAKED -eq 0 ]]; then
     log_info "staked_identity.json already exists on server — not overwriting"
+  elif [[ $HAS_STAKED -ne 1 ]]; then
+    die "Could not tell whether ${SOL_HOME}/staked_identity.json exists on ${SOL_HOST} — nothing was copied. Run this again."
   else
     # Streamed over SSH and created mode 600 — never readable by anyone else
     sol_write_file "${SOL_HOME}/staked_identity.json" 600 < "$IDENTITY_FILE"
@@ -2735,7 +2761,7 @@ if $KEEP_RUNNING_SETUP; then
   log_info "validator.sh left as it is: it belongs to the ${HOST_LABEL} validator that is running,"
   log_info "and Firedancer is staged from it"
 else
-  printf '%s' "$VALIDATOR_SCRIPT" | sol_put "${SOL_HOME}/validator.sh" 755
+  printf '%s' "$VALIDATOR_SCRIPT" | sol_put "${SOL_HOME}/validator.sh" 700
   $DRY_RUN || log_info "validator.sh created"
 fi
 
@@ -3239,7 +3265,9 @@ if [[ "$NETWORK" == "mainnet" && "$CLIENT" != "firedancer" ]] && $SNAPSHOT_PREFE
   PREFETCH_MIRROR="${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR}"
   log_info "Step 16: Fetching the first snapshot from ${PREFETCH_MIRROR//,/, then }"
   PREFETCH_KNOWN=$(printf '"%s", ' "${KNOWN_VALIDATORS[@]}")
-  root_script <<SCRIPT
+  # As the validator user: the download lands in that user's directories, and
+  # root has no business writing or changing an owner in there.
+  sol_script <<SCRIPT
 if systemctl is-active --quiet sol 2>/dev/null; then
   echo "The validator is running — no snapshot is fetched under it"
   exit 0

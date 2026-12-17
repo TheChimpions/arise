@@ -581,7 +581,9 @@ pf_resolve() {
   local u n
   u=$(curl -sS --connect-timeout 5 -m 20 -A curl -o /dev/null -w '%{redirect_url}' "${PF_FROM}/snapshot.tar.bz2" 2>/dev/null || true)
   n=${u%%\?*}; n=${n##*/}
-  [ -n "$u" ] || return 1
+  # Where the mirror sends the download is the mirror's to say; that it is a
+  # web address and nothing else is checked here.
+  case "$u" in http://*|https://*) ;; *) return 1 ;; esac
   [ -z "$1" ] || [ "$n" = "$1" ] || return 1
   printf '%s' "$u"
 }
@@ -604,7 +606,7 @@ pf_worker() {
         fi
         born=$now
       fi
-      got=$(curl -fsS -A curl -m $((PF_DEADLINE_AT - now)) --speed-limit 1048576 --speed-time 30 \
+      got=$(curl -fsS --proto '=http,https' -A curl -m $((PF_DEADLINE_AT - now)) --speed-limit 1048576 --speed-time 30 \
               -r "${start}-$((start + len - 1))" -o - "$url" 2>/dev/null \
             | LC_ALL=C dd of="$PF_FILE" bs=1048576 seek=$((i * PF_CHUNK_MB)) conv=notrunc 2>&1 | awk '/bytes/ { print $1; exit }')
       [ "$got" = "$len" ] && break
@@ -684,7 +686,7 @@ pf_fetch() {
     echo "snapshot pre-download: ${m} no longer serves ${name} — skipped"
     return 1
   fi
-  PF_SIZE=$(curl -sS --connect-timeout 5 -m 20 -A curl -r 0-0 -o /dev/null -D - "$url" 2>/dev/null | tr -d '\r' | sed -nE 's/^[Cc]ontent-[Rr]ange: bytes 0-0\/([0-9]+)$/\1/p')
+  PF_SIZE=$(curl -sS --proto '=http,https' --connect-timeout 5 -m 20 -A curl -r 0-0 -o /dev/null -D - "$url" 2>/dev/null | tr -d '\r' | sed -nE 's/^[Cc]ontent-[Rr]ange: bytes 0-0\/([0-9]+)$/\1/p')
   if [ -z "$PF_SIZE" ]; then
     echo "snapshot pre-download: ${m} does not serve byte ranges — skipped"
     return 1
@@ -862,9 +864,9 @@ EOF
 # again a few times, since "configure" fails within a second and before
 # anything is downloaded.
 fd_render_restart() {
-  cat <<EOF
-FD_BACK_HINT="$1"
-EOF
+  # %q: the hint names this script and the key file by their paths on the
+  # operator's machine, which are not pattern-checked, and root's shell reads it
+  printf 'FD_BACK_HINT=%q\n' "$1"
   cat <<'EOF'
 fd_cg=$(systemctl show -p ControlGroup --value firedancer 2>/dev/null || true)
 fd_old=""

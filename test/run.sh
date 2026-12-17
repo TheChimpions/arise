@@ -3718,15 +3718,23 @@ n")"
   it "with nobody to ask, the identity has to come after '--'"
   assert_contains "$out" "'agave' needs your staked_identity.json: pass it after '--':  -- --identity <path>"
   assert_not_contains "$out" "FAKE"
-  assert_contains "$(fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json")" "$ARISE_AGAVE"
+  out="$(fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json"; echo "rc=$?")"
+  it "with nobody there to read them, flags read back from the host are shown and not run"
+  assert_contains "$out" "Flags read back from the host are only run with you there to check them"
+  assert_contains "$out" "  ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key"
+  assert_not_contains "$out" "FAKE"
+  assert_contains "$out" "rc=1"
+  it "at a terminal the operator is told that the validator user can edit that record"
+  assert_order "$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json" <<<"y")" \
+    "The validator user can edit that record" "$ARISE_AGAVE"
   it "--tag names the release to build"
-  assert_contains "$(fsys "$WORK/mv-rec-jito.responses" upgrade "${st[@]}" --tag v4.4.2-jito -- --identity "$WORK/id.json")" \
+  assert_contains "$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-jito.responses" upgrade "${st[@]}" --tag v4.4.2-jito -- --identity "$WORK/id.json" <<<"y")" \
     "--client jito --client-version v4.4.2-jito --restart --identity $WORK/id.json"
-  out="$(fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json")"
+  out="$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json" <<<"y")"
   it "arise.sh keeps no copy of the validator.sh it replaces, so one is made first"
   assert_contains "$out" "The validator.sh there now is kept as /home/sol/validator.sh.before-arise."
   grep -v 'cp -p' "$WORK/mv-rec-jito.responses" > "$WORK/mv-rec-nocopy.responses"
-  out="$(fsys "$WORK/mv-rec-nocopy.responses" agave "${st[@]}" -- --identity "$WORK/id.json"; echo "rc=$?")"
+  out="$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-nocopy.responses" agave "${st[@]}" -- --identity "$WORK/id.json" <<<"y"; echo "rc=$?")"
   it "and arise.sh is not run when the copy could not be made"
   assert_contains "$out" "not running arise.sh without one"
   assert_not_contains "$out" "FAKE"
@@ -4548,6 +4556,24 @@ STUB
     '\nagave_since=273600\ndisk_ledger=61% 1.2T\ndisk_accounts=40% 800G\ndisk_root=20% 150G\nclock_synced=yes\nreboot_required=yes\nperch_active=active' > "$WORK/hl-ok.responses"
   out=$(STUB_RESPONSES="$WORK/hl-ok.responses" STUB_LOG="$WORK/hl-ok.log" system "${hl[@]}")
 
+  # What the host answers is never arithmetic: bash would evaluate a name
+  # there, and a subscript's command substitution with it.
+  { hl_host 'rpc=up\nbehind=0\nleader_total=8\nleader_left=4\nleader_in=ADMIN_CANDIDATE' ''
+    printf '%s\n' '*monarch@1.2.3.4 true|@fail' "*admin-candidates*|HOME[\$(touch $WORK/arith-ran)]"; } > "$WORK/hl-arith.responses"
+  arith_out=$(STUB_RESPONSES="$WORK/hl-arith.responses" system "${hl[@]}"; echo "rc=$?")
+  it "a leader-slot answer that is not a number is not evaluated"
+  assert_eq "$(test -e "$WORK/arith-ran" && echo ran || echo clean)" "clean"
+  assert_contains "$arith_out" "rc=0"
+  assert_not_contains "$arith_out" "next in about"
+  { hl_host 'rpc=up\nbehind=0' '\nfd_release=v1\\033]0;owned\\007\\r+x\nfd_enabled=enabled\nfd_active=active\nchk_root_owner=sol\nchk_keys=/home/sol/a.json /home/sol/b'"'"';id;'"'"'.json '; } > "$WORK/hl-esc.responses"
+  esc_out=$(STUB_RESPONSES="$WORK/hl-esc.responses" system "${hl[@]}")
+  it "a release name with an escape sequence in it is not printed"
+  assert_not_contains "$esc_out" "zzspoof"
+  it "a file name that would end the quoting is kept out of the command to paste"
+  assert_contains "$esc_out" "'chmod 600 /home/sol/a.json'"
+  assert_not_contains "$esc_out" ";id;"
+  assert_contains "$esc_out" "whose names have unusual characters"
+
   it "system.sh shows which key the identity link points at, and its pubkey"
   assert_contains "$out" "Identity:        /home/sol/identity.json -> /home/sol/staked_identity.json  $HC_ID"
   it "and that this is the node the vote account votes through"
@@ -4713,6 +4739,8 @@ group "recorded arise.sh flags"
     '--swap-size $(reboot)' 'rm -rf /' '--ssh-key /tmp/planted' '--host 6.6.6.6' '--perch-label `id`' '--no-xdp')
   it "a tampered file gives only its plain flags"
   assert_eq "$(arise_flags_command "$hostile")" "--network mainnet --no-xdp"
+  it "a value that is itself a flag does not carry a never-kept flag past the check"
+  assert_eq "$(arise_flags_command "$(printf '%s\n' '--network mainnet' '--no-perch --confirm-format' '--swap-size --identity')")" "--network mainnet"
   it "a date line with anything else in it is not taken"
   assert_eq "$(arise_flags_date '# recorded 2026-01-02 $(reboot)')" ""
 
@@ -4815,6 +4843,15 @@ group "host key pinning"
   it "and never with accept-new"
   assert_not_contains "$(cat "$WORK/pin-sys-ok.log")" "accept-new"
 
+  it "a pinned run accepts that key alone, whatever else known_hosts holds for the host"
+  printf '1.2.3.4 %s\n' "$(cut -d' ' -f1,2 "$WORK/otherkey.pub")" > "$WORK/kh6"
+  KNOWN_HOSTS_FILE="$WORK/kh6" STUB_KEYSCAN="$WORK/scan" STUB_LOG="$WORK/pin-only.log" \
+    STUB_RESPONSES="$ROOT/test/fixtures/host-hexis.responses" \
+    system --host 1.2.3.4 --ssh-key "$WORK/key" --host-key-fingerprint "$HK_FP" >/dev/null
+  assert_contains "$(cat "$WORK/pin-only.log")" "UserKnownHostsFile=$WORK/arise-pinned/1.2.3.4 -o GlobalKnownHostsFile=/dev/null"
+  assert_eq "$(cat "$WORK/arise-pinned/1.2.3.4")" "1.2.3.4 $(cut -d' ' -f1,2 "$WORK/hostkey.pub")"
+  assert_not_contains "$(grep -v '^ssh-keyscan' "$WORK/pin-only.log" | grep -v 'arise-pinned')" "1.2.3.4"
+
   for script in ascend reawaken; do
     mode=upgrade; extra=(--hexis-binary "$WORK/binary")
     if [[ "$script" == reawaken ]]; then mode=status; extra=(--yes); fi
@@ -4882,7 +4919,8 @@ if should_run "exchange"; then
       printf '%s\n' "*exchange probe: from*|$from"
       printf '%s\n' "*exchange probe: to*|$to"
     } > "$WORK/$name.script-responses"
-    { [[ -n "$answers" ]] && printf '%b\n' "$answers"; printf '%s\n' "*sol@1.1.1.1*cat /mnt/ledger*vote_history*|VOTEHISTORY"; } > "$WORK/$name.responses"
+    { [[ -n "$answers" ]] && printf '%b\n' "$answers"; printf '%s\n' "*sol@1.1.1.1*cat /mnt/ledger*vote_history*|VOTEHISTORY" \
+        "*@1.1.1.1 sudo*systemctl cat firedancer|[Service]\\nExecStart=$X_FD run --config /home/sol/firedancer/config.toml"; } > "$WORK/$name.responses"
     : > "$WORK/$name.scripts"; : > "$WORK/$name.ssh"
     out="$(STUB_RESPONSES="$WORK/$name.responses" STUB_SCRIPT_RESPONSES="$WORK/$name.script-responses" \
            STUB_SCRIPT_LOG="$WORK/$name.scripts" STUB_LOG="$WORK/$name.ssh" SUDO_PASS=pw \
@@ -4896,6 +4934,11 @@ if should_run "exchange"; then
   assert_contains "$(system exchange --help)" "Usage: $ROOT/exchange.sh --from <host> --to <host>"
   assert_contains "$(system exchange --to 2.2.2.2)" "--from is required"
   assert_contains "$(system --help)" "exchange     Move the staked identity"
+  it "--version prints the version in VERSION"
+  assert_eq "$(system --version)" "arise $(cat "$ROOT/VERSION")"
+  it "an installed copy names itself by ARISE_CMD in what it prints"
+  assert_contains "$(ARISE_CMD=arise system --help)" "Usage: arise [goal]"
+  assert_contains "$(ARISE_CMD=arise system --help)" "  arise jito --host <ip>"
   it "--from and --to are required"
   assert_contains "$(exchange --to 2.2.2.2)" "--from is required"
   assert_contains "$(exchange --from 1.1.1.1)" "--to is required"
@@ -4999,8 +5042,23 @@ if should_run "exchange"; then
   assert_contains "$(cat "$WORK/f2f.ssh")" "monarch@1.1.1.1 sudo -k -S -p '' $X_FD wait --min-idle-seconds 120 --max-delinquent-stake 5 --skip-snapshot-check --config /home/sol/firedancer/config.toml"
   assert_not_contains "$(cat "$WORK/f2f.ssh")" "sol@1.1.1.1 $X_FD wait"
 
-  it "that wait is the only thing run as root"
-  assert_eq "$(grep 'sudo' "$WORK/f2f.ssh" | grep -vc ' true$')" "1"
+  it "root runs that wait and, before it, reads the unit: nothing else"
+  assert_eq "$(grep 'sudo' "$WORK/f2f.ssh" | grep -vc ' true$')" "2"
+  assert_order "$(cat "$WORK/f2f.ssh")" "monarch@1.1.1.1 sudo -k -S -p '' systemctl cat firedancer" "monarch@1.1.1.1 sudo -k -S -p '' $X_FD wait"
+
+  it "a Firedancer binary the unit does not run is never run as root"
+  x_run f2f-liar "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" \
+    "*@1.1.1.1 sudo*systemctl cat firedancer|ExecStart=/opt/firedancer/bin/firedancer run --config /home/sol/firedancer/config.toml" --yes
+  assert_contains "$out" "does not run $X_FD with /home/sol/firedancer/config.toml"
+  assert_not_contains "$(cat "$WORK/f2f-liar.ssh")" "wait --min-idle"
+  assert_not_contains "$(cat "$WORK/f2f-liar.ssh")" "set-identity"
+
+  it "an identity.json that cannot be repointed on the old host undoes the move"
+  EXCHANGE_RETRY_SECONDS=0 x_run a2a-nolink "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" \
+    "*sol@1.1.1.1 ln -sfn unstaked*|@fail\n*sol@2.2.2.2*contact-info*|Identity: $X_U2" --yes
+  assert_contains "$out" "Could not point /home/sol/identity.json at the unstaked key"
+  assert_contains "$out" "runs the staked identity again"
+  assert_not_contains "$(cat "$WORK/a2a-nolink.ssh")" "sol@2.2.2.2 $X_BIN --ledger /mnt/ledger set-identity"
   assert_not_contains "$(cat "$WORK/f2f.ssh")" "wait-for-restart-window"
 
   it "the old one lets go, its history is passed along, and the new one takes with it"

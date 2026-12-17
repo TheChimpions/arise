@@ -51,7 +51,7 @@ DRY_RUN=false
 
 usage() {
   cat <<EOF
-Usage: $0 --from <host> --to <host> [OPTIONS]
+Usage: $([[ -n "${ARISE_CMD:-}" ]] && echo "${ARISE_CMD} exchange" || echo "$0") --from <host> --to <host> [OPTIONS]
 
 Moves the staked identity from the validator that is voting (--from) to a
 standby that is running and caught up on its unstaked identity (--to). Neither
@@ -168,11 +168,14 @@ side_resolve() {
   [[ -f "$SSH_KEY" ]] || die "SSH key not found: $SSH_KEY"
 }
 # Agent and port forwarding are off for both: nothing of this machine's is
-# lent to either host, and an alias's LocalForward is not opened.
+# lent to either host, and an alias's LocalForward is not opened. A connection
+# that goes quiet is given up on after half a minute, so a step never hangs
+# while the identity runs on neither host.
 side_opts() {
   printf '%s\n' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o IdentitiesOnly=yes \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-    -o ForwardAgent=no -o ClearAllForwardings=yes -i "$1"
+    -o ForwardAgent=no -o ClearAllForwardings=yes \
+    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -i "$1"
 }
 
 side_resolve "$FROM_HOST" "$FROM_KEY"
@@ -335,6 +338,8 @@ if [[ "$FROM_CLIENT" == "firedancer" ]]; then
 else
   FROM_VH_READ="cat ${FROM_VH:-}"
 fi
+# Read from the host and put into commands run there: a plain path, or nothing
+[[ -z "$FROM_VH" || "$FROM_VH" =~ $RE_PATH ]] || die "The vote history path read from ${FROM_SOL} is not a plain path: ${FROM_VH}"
 if $USE_VOTE_HISTORY; then
   [[ "$FROM_VH" =~ $RE_PATH ]] || die "No vote history file for ${STAKED_PK} on ${FROM_SOL}. Pass --no-vote-history to wait for finality instead"
 fi
@@ -407,6 +412,9 @@ fi
 # slots. Between two Firedancer hosts, the one holding the identity is asked for
 # the window with its own 'wait' (nothing stops, so its snapshot check is left
 # out), and slots are asked of the RPC given with --rpc-url.
+for rpc_port_of in "$FROM_FACTS" "$TO_FACTS"; do
+  [[ "$(fact "$rpc_port_of" rpc_port)" =~ ^[0-9]{0,5}$ ]] || die "The RPC port read from a host's validator.sh is not a number"
+done
 WINDOW_ARGS="--min-idle-time ${MIN_IDLE_TIME} --max-delinquent-stake ${MAX_DELINQUENT_STAKE} --skip-new-snapshot-check"
 if $BOTH_FD; then
   RPC_SIDE="to"
@@ -471,6 +479,15 @@ if $BOTH_FD; then
   ADMIN_HOST="${ADMIN_USER}@${FROM_ADDR}"
   can_ssh "$ADMIN_HOST" || die "Cannot log in as ${ADMIN_HOST}, which is needed to run 'firedancer wait' as root. Pass --admin-user if the user that holds sudo has another name"
   ask_sudo_pass || die "No root access on ${FROM_ADDR} — nothing was changed"
+  # Root is about to run ${FROM_BIN}, and that path is the validator user's
+  # answer. It is run only when root's own reading of firedancer.service names
+  # the same binary and config: the unit already runs them as root. Without
+  # this, the validator user of a host that runs Agave could say it runs
+  # Firedancer, name a file of its own, and have it run as root.
+  UNIT_EXEC=$(admin_root_exec "systemctl cat firedancer" </dev/null 2>/dev/null | sed -n 's/^ExecStart=//p' | head -1 || true)
+  if [[ "$UNIT_EXEC" != "${FROM_BIN} "* || " ${UNIT_EXEC} " != *" --config ${FROM_FD_CONFIG} "* ]]; then
+    die "firedancer.service on ${FROM_ADDR}, read as root, does not run ${FROM_BIN} with ${FROM_FD_CONFIG} — not running that as root. Nothing was changed"
+  fi
 fi
 
 if ! $ASSUME_YES; then
@@ -497,9 +514,6 @@ fi
 log_info "Step 3: ${FROM_SOL} drops to its unstaked identity"
 from_drop || die "${FROM_SOL} did not switch identity — nothing was changed. The staked identity is still there"
 # From here on the staked identity runs nowhere until step 5 is done.
-# A restart of the old host must not bring it back.
-from_ssh "ln -sfn unstaked_identity.json ${FROM_HOME}/identity.json" </dev/null \
-  || log_warn "Could not point ${FROM_HOME}/identity.json at the unstaked key on ${FROM_SOL} — do it by hand, or a restart there brings the staked identity back"
 
 # give_back <what failed> — the standby did not take the identity: hand it back
 # to the old host, unless the standby turns out to be running it after all.
@@ -528,6 +542,16 @@ give_back() {
   fi
   exit 1
 }
+
+# A restart of the old host must not bring the staked identity back. If the
+# link cannot be changed the move is undone, not carried on with: a host that
+# still boots the staked key would run it beside the new one after its next restart.
+FROM_LINKED=false
+for _ in 1 2 3; do
+  if from_ssh "ln -sfn unstaked_identity.json ${FROM_HOME}/identity.json" </dev/null; then FROM_LINKED=true; break; fi
+  sleep "${EXCHANGE_RETRY_SECONDS:-3}"
+done
+$FROM_LINKED || give_back "Could not point ${FROM_HOME}/identity.json at the unstaked key on ${FROM_SOL}"
 
 # ---------------------------------------------------------------------------
 # Step 4: what the identity has voted on goes to the new host
