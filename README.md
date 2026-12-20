@@ -102,7 +102,8 @@ The goal names the client the host should end up running. On a new server it set
 | `agave` | Plain Agave | Built on the server from `anza-xyz/agave`. No Block Engine or tips |
 | `agaveyuca` | AgaveYuca: Jito with the Yuca leader client | Public release of `yuca-gg/agaveyuca`, checksum verified. No BAM |
 | `fireyuca` | FireYuca: Firedancer with the Yuca leader client | Public release of `yuca-gg/fireyuca`, checksum verified |
-| `vanilla` | Vanilla Firedancer | A binary you built from `firedancer-io/firedancer`, which publishes source only |
+| `vanilla` | Vanilla Firedancer | A binary you built from `firedancer-io/firedancer`, which publishes source only; `--tag <tag>` builds it on the server instead |
+| `firebam` | FireBAM: Jito's Firedancer with [BAM](https://bam.dev/validators/#firebam) | Built on the server from `jito-foundation/firebam`, which publishes source only. `-- --fd-binary` takes a build of yours instead |
 | `hexis` | Jito with the Hexis arb client | Private Hexis release. Mainnet only |
 | `firedancer` | Firedancer with the Hexis Concorde | Private Hexis release. Mainnet only |
 | `upgrade` | Whatever the host runs now | The newest release of it |
@@ -151,7 +152,7 @@ You run `system.sh`. These are what it hands each step to:
 |---|---|---|
 | `system.sh` | The System: status window and quests | Reports what a host runs, asks for what a move needs, and runs the script that owns it |
 | `arise.sh` | Raising a new shadow soldier | Sets a server up as a validator: users, disks, kernel tuning, the client, systemd, firewall, SSH hardening, perch. Also changes client on a Jito or Agave host |
-| `reawaken.sh` | A Re-Awakening | Stages Firedancer (vanilla, FireYuca or the Hexis Concorde), cuts a running validator over to it, upgrades it there, and takes it back |
+| `reawaken.sh` | A Re-Awakening | Stages Firedancer (vanilla, FireBAM, FireYuca or the Hexis Concorde), cuts a running validator over to it, upgrades it there, and takes it back |
 | `ascend.sh` | Levelling up | Upgrades the Hexis Agave client, or moves a Jito or plain Agave validator onto it |
 | `exchange.sh` | Shadow Exchange | Moves the staked identity between two running hosts |
 
@@ -161,7 +162,7 @@ You run `system.sh`. These are what it hands each step to:
 - [docs/arise.md](docs/arise.md): every setup flag, what the setup does step by step, disks, XDP, what to check afterwards, troubleshooting
 - [docs/exchange.md](docs/exchange.md): moving the staked identity
 - [docs/yuca.md](docs/yuca.md): AgaveYuca and FireYuca
-- [docs/firedancer.md](docs/firedancer.md): vanilla Firedancer and the Hexis Concorde, snapshots, cutover and rollback
+- [docs/firedancer.md](docs/firedancer.md): vanilla Firedancer, FireBAM and the Hexis Concorde, snapshots, cutover and rollback
 - [docs/hexis.md](docs/hexis.md): the Hexis arb client; the same upgrade by hand is in [HEXIS-UPGRADE.md](HEXIS-UPGRADE.md)
 - [docs/security-model.md](docs/security-model.md) and [SECURITY.md](SECURITY.md)
 

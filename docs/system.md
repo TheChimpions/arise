@@ -6,7 +6,7 @@
 # What does this host run, and what can be done from here?
 ./system.sh --host <ip> --ssh-key ~/.ssh/<key>
 
-# Or name the goal straight away: upgrade | jito | agave | hexis | firedancer | vanilla | agaveyuca | fireyuca
+# Or name the goal straight away: upgrade | jito | agave | hexis | firedancer | vanilla | agaveyuca | fireyuca | firebam
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
 
@@ -123,7 +123,8 @@ A goal names the client the host should end up running, and `system.sh` works ou
 - **back** is `reawaken.sh rollback`, when the goal is the Agave-family client kept behind Firedancer. For a different one the new client is installed behind Firedancer while it keeps running, and `rollback` then starts it, so the validator is stopped once: `arise.sh` does that for `jito` and `agave`, and for `hexis` it is `ascend.sh migrate` without `--restart` followed by `reawaken.sh rollback`.
 - **`arise.sh`** moves use the flags it recorded on the host, or ones read back from `validator.sh` (see above). `system.sh` shows the command, asks for your identity file, and asks once more before running it, because `arise.sh` itself restarts an Agave-family validator at the next window without asking.
 - **`agaveyuca`** and **`fireyuca`** are two more goals, for the Yuca leader client: `agaveyuca` is an `arise.sh` move like `jito`, `fireyuca` a Firedancer move like `vanilla` but from a public release. Their table, and the builders they need, are in [docs/yuca.md](yuca.md).
-- **`upgrade`** is the newest Yuca release on an AgaveYuca or FireYuca host, the newest Hexis release on a Hexis Agave or Concorde host, a binary you built on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
+- **`firebam`** is one more, for Jito's Firedancer with BAM: a Firedancer move like `vanilla`, built on the host from `jito-foundation/firebam` at the newest release or the tag `--tag` names. `-- --fd-binary <path>` takes a build of yours instead. See [docs/firedancer.md](firedancer.md#firebam).
+- **`upgrade`** is the newest Yuca release on an AgaveYuca or FireYuca host, the newest Hexis release on a Hexis Agave or Concorde host, the newest FireBAM release built on a FireBAM host, a binary you built (or a tag named with `--tag`, built on the host) on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
 
 ```bash
 ./system.sh upgrade    --host <ip> --ssh-key ~/.ssh/<key>

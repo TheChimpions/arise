@@ -76,7 +76,7 @@ terminal it then asks which of those to do, and runs it. This is the only script
 to run: it hands each step to the script that owns it.
 
 A new server, with no validator yet, is set up by the goal for its client (jito, agave,
-firedancer, agaveyuca or fireyuca), with your keys and choices after '--'; they go to arise.sh:
+firedancer, agaveyuca, fireyuca or firebam), with your keys and choices after '--'; they go to arise.sh:
   ${SELF_SHORT} jito --host <ip> --ssh-key <path> -- --identity <staked_identity.json> \\
       --vote-account <pubkey> --network mainnet --jito-region frankfurt --bam
 
@@ -89,6 +89,8 @@ Goals — each names the client the host should end up running:
   vanilla      Onto vanilla Firedancer, from a binary you built for the host
   agaveyuca    Onto AgaveYuca: Jito with the Yuca leader client
   fireyuca     Onto FireYuca: Firedancer with the Yuca leader client
+  firebam      Onto FireBAM: Jito's Firedancer with BAM, built on the host from Jito's source
+               (--tag names the tag; '-- --fd-binary <path>' takes a build of yours instead)
 
 The two Yuca goals need the builders the Yuca team gave you, once: after '--' as
 --yuca-builders <host:port>[,<host:port>], or typed when asked. From then on they are
@@ -137,7 +139,7 @@ if [[ "${1:-}" == "exchange" ]]; then
 fi
 
 case "${1:-}" in
-  upgrade|hexis|firedancer|vanilla|jito|agave|agaveyuca|fireyuca) GOAL="$1"; shift ;;
+  upgrade|hexis|firedancer|vanilla|jito|agave|agaveyuca|fireyuca|firebam) GOAL="$1"; shift ;;
 esac
 
 while [[ $# -gt 0 ]]; do
@@ -329,6 +331,7 @@ echo \"fd_release=\$(readlink ${FD_DIR}/firedancer 2>/dev/null | sed -e 's|^rele
 echo \"fd_config=\$(test -f ${FD_DIR}/config.toml && echo yes || echo no)\"
 echo \"fd_arb=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[arb\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
 echo \"fd_yuca=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[tiles\.yucacl\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
+echo \"fd_bam=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[tiles\.bam\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
 echo \"fd_yuca_builders=\$(awk '/^[[:space:]]*\[/ { s = (\$1 == \"[tiles.yucacl]\") } s && \$1 == \"builders\" { print; exit }' ${FD_DIR}/config.toml 2>/dev/null | grep -oE '\"[^\"]*\"' | tr -d '\"' | paste -sd, -)\"
 echo \"yuca_release=\$(readlink /home/${SOL_USER}/${YUCA_DIR_NAME}/agave-validator 2>/dev/null | sed -e 's|^releases/||' -e 's|/agave-validator\$||')\"
 echo \"fd_signer=\$(test -e ${FD_DIR}/arb-signer.json && echo yes || echo no)\"
@@ -591,16 +594,21 @@ report_host() {
 # operator made, told apart by whether its config has an [arb] table.
 FD_IS_VANILLA=false
 FD_IS_YUCA=false
+FD_IS_BAM=false
 if [[ "$(fact fd_config)" == "yes" && "$(fact fd_arb)" == "no" ]]; then
-  # FireYuca is known by the Yuca client's table in its config
-  if [[ "$(fact fd_yuca)" == "yes" ]]; then FD_IS_YUCA=true; else FD_IS_VANILLA=true; fi
+  # FireYuca is known by the Yuca client's table in its config, FireBAM by BAM's
+  if [[ "$(fact fd_yuca)" == "yes" ]]; then FD_IS_YUCA=true
+  elif [[ "$(fact fd_bam)" == "yes" ]]; then FD_IS_BAM=true
+  else FD_IS_VANILLA=true; fi
 fi
+$FD_IS_BAM && FD_FLAVOR_LABEL="$FD_BAM_LABEL"
 $FD_IS_VANILLA && FD_FLAVOR_LABEL="$FD_VANILLA_LABEL"
 $FD_IS_YUCA && FD_FLAVOR_LABEL="$YUCA_FIRE_LABEL"
 # The same, as it is named in the middle of a sentence
 FD_SHORT="the Hexis Concorde"
 $FD_IS_VANILLA && FD_SHORT="vanilla Firedancer"
 $FD_IS_YUCA && FD_SHORT="FireYuca"
+$FD_IS_BAM && FD_SHORT="FireBAM"
 
 # The builders this host's Yuca client is given, wherever they are written
 # down: validator.sh on an AgaveYuca host, the Firedancer config on a FireYuca
@@ -658,6 +666,30 @@ elif [[ -n "$FACTS" ]]; then
   esac
 fi
 
+# FireBAM is built on the host from a tag of Jito's source: the one named with
+# --tag, else the newest release that is not a prerelease.
+NEW_FIREBAM=""
+if [[ -n "$TAG" ]]; then
+  [[ "$TAG" =~ $RE_FD_SOURCE_TAG ]] && NEW_FIREBAM="$TAG"
+elif [[ -n "$FACTS" ]] && { [[ -z "$GOAL" || "$GOAL" == "firebam" ]] || { [[ "$GOAL" == "upgrade" ]] && $FD_IS_BAM; }; }; then
+  # On mainnet only a release Jito's notes call mainnet ready
+  if $NOT_MAINNET; then NEW_FIREBAM=$(fd_bam_latest_tag other || true); else NEW_FIREBAM=$(fd_bam_latest_tag mainnet || true); fi
+fi
+# fd_source_arg <bam|vanilla> — how the binary of a source-only Firedancer gets
+# onto the host, added to CMD: the binary you pass after '--', else a build on
+# the host at a tag. Vanilla Firedancer is built there only when --tag names one.
+fd_source_arg() {
+  local tag=""
+  if pass_has --fd-binary; then NEED+="${NEED:+ }fd-binary"; return 0; fi
+  if [[ -n "$TAG" && ! "$TAG" =~ $RE_FD_SOURCE_TAG ]]; then
+    CMD=""; NEED=""
+    NOTE="--tag ${TAG} is not a tag of the source to build (v<year>.<minor>.<patch>, e.g. v26.11.4)"
+    return 0
+  fi
+  if [[ "$1" == "bam" ]]; then tag="$NEW_FIREBAM"; else tag="$TAG"; fi
+  if [[ -n "$tag" ]]; then CMD+=" --fd-build '${tag}'"; else NEED+="${NEED:+ }fd-binary"; fi
+}
+
 # ---------------------------------------------------------------------------
 # Routing: goal -> the one command that moves this host towards it
 # ---------------------------------------------------------------------------
@@ -667,7 +699,7 @@ fi
 # ARISE_GUESSED (the arise.sh flags were read back from validator.sh, not
 # recorded by arise.sh) and ARISE_BLOCKED (the move is arise.sh's and its
 # flags could not be worked out).
-ALL_GOALS="upgrade hexis firedancer vanilla jito agave agaveyuca fireyuca"
+ALL_GOALS="upgrade hexis firedancer vanilla jito agave agaveyuca fireyuca firebam"
 pass_has() { local a; for a in ${PASS[@]+"${PASS[@]}"}; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
 # A host set up for Firedancer alone has a validator.sh, as the record of its
 # settings, and no Agave client behind it: nothing to roll back to or to stop.
@@ -795,6 +827,7 @@ route() {
     fd_staged="concorde"
     $FD_IS_VANILLA && fd_staged="vanilla"
     $FD_IS_YUCA && fd_staged="yuca"
+    $FD_IS_BAM && fd_staged="bam"
   fi
   # A cutover that needed a reboot for huge pages: Firedancer came up by itself
   # and the last steps (jag-snap, perch's endpoints) are still to do.
@@ -812,10 +845,14 @@ route() {
             elif [[ -z "$NEW_YUCA_FD" ]]; then NOTE="could not read the newest FireYuca release — pass --tag"
             elif [[ "$NEW_YUCA_FD" == "$(tag_fact fd_release)" ]]; then NOTE="already on ${NEW_YUCA_FD}"
             else CMD="./reawaken.sh upgrade ${HOST_ARGS} --fd-tag '${NEW_YUCA_FD}'"; fi
-          elif $FD_IS_VANILLA && [[ -n "$TAG" ]]; then
-            NOTE="vanilla Firedancer has no releases to name with --tag: it is upgraded from a binary you built. For a Hexis release the goal is 'firedancer'"
+          elif $FD_IS_VANILLA && [[ -n "$TAG" && ! "$TAG" =~ $RE_FD_SOURCE_TAG ]]; then
+            NOTE="vanilla Firedancer has no releases to name with --tag: it is upgraded from a binary you built, or built on the host from a source tag (v26.11.4). For a Hexis release the goal is 'firedancer'"
+          elif $FD_IS_BAM && ! pass_has --fd-binary && [[ -n "$NEW_FIREBAM" && "${NEW_FIREBAM}+firebam" == "$(tag_fact fd_release)" ]]; then
+            NOTE="already on ${NEW_FIREBAM}"
+          elif $FD_IS_BAM; then
+            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; fd_source_arg bam
           elif $FD_IS_VANILLA; then
-            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; NEED="fd-binary"
+            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; fd_source_arg vanilla
           elif [[ -z "$NEW_FD" ]]; then NOTE="could not read the release list — pass --tag"
           elif [[ "$NEW_FD" == "$(tag_fact fd_release)" ]]; then NOTE="already on ${NEW_FD}"
           else CMD="./reawaken.sh upgrade ${HOST_ARGS} --fd-tag '${NEW_FD}'"; fi ;;
@@ -865,11 +902,16 @@ route() {
         # Without a tag arise.sh takes the newest release itself
         yuca_arise_route
       fi ;;
-    firedancer|vanilla|fireyuca)
+    firedancer|vanilla|fireyuca|firebam)
       want="concorde"; other="vanilla"
       [[ "$1" == "vanilla" ]] && { want="vanilla"; other="firedancer"; }
+      if [[ "$1" == "firebam" ]]; then
+        want="bam"
+        case "$fd_staged" in concorde) other="firedancer" ;; yuca) other="fireyuca" ;; *) other="vanilla" ;; esac
+      fi
+      if [[ "$fd_staged" == "bam" && "$1" != "firebam" ]]; then other="firebam"; fi
       if [[ "$1" == "fireyuca" ]]; then
-        want="yuca"; other="${fd_staged/concorde/firedancer}"
+        want="yuca"; other="${fd_staged/concorde/firedancer}"; [[ "$fd_staged" == "bam" ]] && other="firebam"
         if [[ -n "$TAG" && -z "$NEW_YUCA_FD" ]]; then
           NOTE="--tag ${TAG} is not a FireYuca release (v<Firedancer>+fireyuca.<N>)"
           return 0
@@ -886,8 +928,10 @@ route() {
         # The other Firedancer runs here: one restart moves between the two
         if $unfinished; then
           NOTE="the cutover to ${FD_FLAVOR_LABEL} is not finished: finish it first (goal: ${other})"
+        elif [[ "$want" == "bam" ]]; then
+          CMD="./reawaken.sh upgrade ${HOST_ARGS} --bam"; fd_source_arg bam
         elif [[ "$want" == "vanilla" ]]; then
-          CMD="./reawaken.sh upgrade ${HOST_ARGS} --vanilla"; NEED="fd-binary"
+          CMD="./reawaken.sh upgrade ${HOST_ARGS} --vanilla"; fd_source_arg vanilla
         elif [[ "$want" == "yuca" ]]; then
           # Without a tag reawaken.sh takes the newest release itself
           CMD="./reawaken.sh upgrade ${HOST_ARGS} --yuca${NEW_YUCA_FD:+ --fd-tag '${NEW_YUCA_FD}'}"
@@ -901,9 +945,12 @@ route() {
         CMD="./reawaken.sh cutover ${HOST_ARGS}"
         if has_agave_client; then NOTE="$(tag_fact fd_release) is staged; this stops ${SOURCE_LABEL} and starts it"
         else NOTE="$(tag_fact fd_release) is staged and nothing is running; this starts it"; fi
-      elif [[ "$want" == "vanilla" ]]; then
-        CMD="./reawaken.sh stage ${HOST_ARGS} --vanilla"; NEED="fd-binary"
+      elif [[ "$want" == "bam" ]]; then
         NOTE="stages only; run the same goal again to cut over"
+        CMD="./reawaken.sh stage ${HOST_ARGS} --bam"; fd_source_arg bam
+      elif [[ "$want" == "vanilla" ]]; then
+        NOTE="stages only; run the same goal again to cut over"
+        CMD="./reawaken.sh stage ${HOST_ARGS} --vanilla"; fd_source_arg vanilla
       elif [[ "$want" == "yuca" ]]; then
         CMD="./reawaken.sh stage ${HOST_ARGS} --yuca${NEW_YUCA_FD:+ --fd-tag '${NEW_YUCA_FD}'}"
         yuca_builders_arg
@@ -1027,7 +1074,7 @@ ask_builders() {
 UNFINISHED=false
 if [[ "$STATE" != "unreachable" && "$STATE" != "fresh" && -z "${ARISE_FLAGS:-}" ]] && pass_has --identity && pass_has --vote-account; then
   case "$GOAL" in
-    jito|agave|firedancer|agaveyuca|fireyuca)
+    jito|agave|firedancer|agaveyuca|fireyuca|firebam)
       if [[ "$(word_fact agave_active)" != "active" && "$(word_fact fd_active)" != "active" ]]; then
         STATE="fresh"
         UNFINISHED=true
@@ -1054,8 +1101,8 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
     if [[ -z "$GOAL" ]]; then
       echo ""
       echo -e "  ${BOLD}Set it up from here? Which client should it run?${NC}"
-      NEW_CLIENTS=(jito agave fireyuca agaveyuca firedancer)
-      NEW_LABELS=("Jito" "plain Agave" "FireYuca: Firedancer with the Yuca leader client" "AgaveYuca: Jito with the Yuca leader client" "Firedancer with the Hexis Concorde")
+      NEW_CLIENTS=(jito agave fireyuca agaveyuca firedancer firebam)
+      NEW_LABELS=("Jito" "plain Agave" "FireYuca: Firedancer with the Yuca leader client" "AgaveYuca: Jito with the Yuca leader client" "Firedancer with the Hexis Concorde" "FireBAM: Jito's Firedancer with BAM, built on the server from Jito's source")
       for i in "${!NEW_CLIENTS[@]}"; do
         printf '    %b%d)%b %-11s %s\n' "$BOLD" "$((i + 1))" "$NC" "${NEW_CLIENTS[$i]}" "${NEW_LABELS[$i]}"
       done
@@ -1073,7 +1120,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
       fi
     fi
     case "$GOAL" in
-      jito|agave|firedancer|agaveyuca|fireyuca)
+      jito|agave|firedancer|agaveyuca|fireyuca|firebam)
         echo "  A new server needs a few things from you. Enter on an empty line stops, with nothing changed."
         ask_file --identity "your staked_identity.json"
         ask_value --vote-account "Vote account (its public key)" "$RE_PUBKEY" "A base58 public key, 32 to 44 characters"
@@ -1101,7 +1148,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
   # can be added from here: ssh itself asks for the password, once, so a wrong
   # one is a single failed login and nothing typed passes through this script.
   if [[ "$STATE" == "unreachable" ]] && ! $PRINT_ONLY && ! pass_has --dry-run && hexis_can_prompt \
-     && [[ "$GOAL" =~ ^(jito|agave|firedancer|agaveyuca|fireyuca)$ ]] && pass_has --identity && pass_has --vote-account; then
+     && [[ "$GOAL" =~ ^(jito|agave|firedancer|agaveyuca|fireyuca|firebam)$ ]] && pass_has --identity && pass_has --vote-account; then
     KEY_USER="$(pass_value --root-user || true)"; KEY_USER="${KEY_USER:-root}"
     KEY_ERR=""
     if ! KEY_ERR=$(ssh "${SSH_OPTS[@]}" "${KEY_USER}@${SSH_HOST}" true 2>&1 </dev/null) \
@@ -1140,15 +1187,29 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
     fi
   fi
   case "$GOAL" in
-    jito|agave|firedancer|agaveyuca|fireyuca)
+    jito|agave|firedancer|agaveyuca|fireyuca|firebam)
       if pass_has --identity && pass_has --vote-account; then
         case "$GOAL" in
+          firebam)
+            CMD="./arise.sh ${ARISE_HOST_ARGS} --client firedancer --bam"
+            # Built on the server from Jito's source, unless you pass a binary
+            if ! pass_has --fd-binary && ! pass_has --fd-build; then
+              NEW_FIREBAM="$TAG"
+              [[ -n "$NEW_FIREBAM" ]] || NEW_FIREBAM=$(fd_bam_latest_tag "$(pass_value --network || echo mainnet)" || true)
+              if [[ ! "$NEW_FIREBAM" =~ $RE_FD_SOURCE_TAG ]]; then
+                if [[ -n "$TAG" ]]; then log_error "--tag ${TAG} is not a tag of the FireBAM source to build (e.g. v26.11.4)"
+                else log_error "Could not find a release of ${FD_BAM_REPO} to build for this cluster (on mainnet, one its notes call mainnet ready): name the tag to build with --tag, or pass '-- --fd-binary <path>'"; fi
+                exit 1
+              fi
+              CMD+=" --fd-build $(printf '%q' "$NEW_FIREBAM")"
+            fi ;;
           agaveyuca) CMD="./arise.sh ${ARISE_HOST_ARGS} --client jito --yuca" ;;
           fireyuca)  CMD="./arise.sh ${ARISE_HOST_ARGS} --client firedancer --yuca" ;;
           *)         CMD="./arise.sh ${ARISE_HOST_ARGS} --client ${GOAL}" ;;
         esac
         if [[ -n "$TAG" ]]; then
           case "$GOAL" in
+            firebam)             ;;
             firedancer|fireyuca) CMD+=" --fd-tag $(printf '%q' "$TAG")" ;;
             agaveyuca)           CMD+=" --yuca-tag $(printf '%q' "$TAG")" ;;
             *)                   CMD+=" --client-version $(printf '%q' "$TAG")" ;;
@@ -1174,7 +1235,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
       ;;
   esac
   NEW_GOAL="jito"
-  case "$GOAL" in agave|firedancer|agaveyuca|fireyuca) NEW_GOAL="$GOAL" ;; esac
+  case "$GOAL" in agave|firedancer|agaveyuca|fireyuca|firebam) NEW_GOAL="$GOAL" ;; esac
   NEW_EXTRA=""
   [[ "$NEW_GOAL" == *yuca ]] && NEW_EXTRA=" --yuca-builders <host:port>[,<host:port>]"
   echo ""
@@ -1182,7 +1243,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
   echo "      --identity <staked_identity.json> --vote-account <pubkey> \\"
   echo "      --commission-bps <bps> --network mainnet${NEW_EXTRA}"
   echo ""
-  echo "  The goal is the client: jito, agave, firedancer, agaveyuca or fireyuca. Everything after '--' goes to"
+  echo "  The goal is the client: jito, agave, firedancer, agaveyuca, fireyuca or firebam. Everything after '--' goes to"
   echo "  arise.sh, which sets the server up (./arise.sh --help), e.g. --jito-region frankfurt --bam"
   [[ -n "$GOAL" ]] && exit 1
   exit 0
@@ -1237,7 +1298,7 @@ paint() {
     -e "s/(8[0-9]% used)/${y}\\1${n}/g" \
     -e "s/^(    )(!)(  )/\\1${y}\\2${n}\\3/" \
     -e "s/^(       fix: )(.*)$/${d}\\1${n}\\2/" \
-    -e "s/^(    )(upgrade|hexis|firedancer|vanilla|jito|agaveyuca|fireyuca|agave)( +)/\\1${b}${g}\\2${n}\\3/" \
+    -e "s/^(    )(upgrade|hexis|firedancer|vanilla|jito|agaveyuca|fireyuca|firebam|agave)( +)/\\1${b}${g}\\2${n}\\3/" \
     -e "s/^( +)([^ ]*system\\.sh .*)$/\\1${c}\\2${n}/" \
     -e "s/^( +runs: .*)$/${d}\\1${n}/"
 }
@@ -1279,20 +1340,28 @@ describe() {
       else DESC="Move from ${SOURCE_LABEL} onto the Hexis Agave client ${NEW_AGAVE}. Restarts the validator at a safe window"; fi ;;
     *"reawaken.sh stage"*)
       if [[ "$ROUTED" == "fireyuca" ]]; then DESC="Move to FireYuca, step 1 of 2: put ${NEW_YUCA_FD:-the newest release} on the host. Nothing is stopped or started"
+      elif [[ "$ROUTED" == "firebam" && "$CMD" == *" --fd-build "* ]]; then DESC="Move to FireBAM, step 1 of 2: build ${NEW_FIREBAM} on the host from Jito's source and stage it. No validator is stopped or started"
+      elif [[ "$ROUTED" == "firebam" ]]; then DESC="Move to FireBAM, step 1 of 2: put your build on the host. Nothing is stopped or started"
       elif [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 1 of 2: put your build on the host. Nothing is stopped or started"
       else DESC="Move to Firedancer, step 1 of 2: put ${NEW_FD} on the host. Nothing is stopped or started"; fi ;;
     *"reawaken.sh cutover"*)
       if [[ "$STATE" == "firedancer" ]]; then DESC="Finish the move to Firedancer: it is running, the last steps are still to do"
       elif [[ "$ROUTED" == "fireyuca" ]]; then DESC="Move to FireYuca, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"
+      elif [[ "$ROUTED" == "firebam" ]]; then DESC="Move to FireBAM, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"
       elif [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"
       else DESC="Move to Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"; fi ;;
     *"reawaken.sh upgrade"*)
       case "$ROUTED" in
         vanilla)    DESC="Switch from ${FD_SHORT} to vanilla Firedancer, from a build of yours. Restarts Firedancer" ;;
+        firebam)
+          if [[ "$CMD" == *" --fd-build "* ]]; then DESC="Switch from ${FD_SHORT} to FireBAM ${NEW_FIREBAM}, built on the host from Jito's source. Restarts Firedancer"
+          else DESC="Switch from ${FD_SHORT} to FireBAM, from a build of yours. Restarts Firedancer"; fi ;;
         firedancer) DESC="Switch from ${FD_SHORT} to the Hexis Concorde, ${NEW_FD}. Restarts Firedancer" ;;
         fireyuca)   DESC="Switch from ${FD_SHORT} to FireYuca, ${NEW_YUCA_FD:-the newest release}. Restarts Firedancer" ;;
         *)
           if $FD_IS_YUCA; then DESC="Upgrade FireYuca, $(tag_fact fd_release) -> ${NEW_YUCA_FD}. Restarts it"
+          elif $FD_IS_BAM && [[ "$CMD" == *" --fd-build "* ]]; then DESC="Upgrade FireBAM, $(tag_fact fd_release) -> ${NEW_FIREBAM}, built on the host from Jito's source. Restarts it"
+          elif $FD_IS_BAM; then DESC="Upgrade FireBAM, $(tag_fact fd_release) -> a newer build of yours. Restarts it"
           elif $FD_IS_VANILLA; then DESC="Upgrade vanilla Firedancer, $(tag_fact fd_release) -> a newer build of yours. Restarts it"
           else DESC="Upgrade Firedancer, $(tag_fact fd_release) -> ${NEW_FD}. Restarts it"; fi ;;
       esac ;;
@@ -1438,11 +1507,20 @@ if [[ -z "$CMD" ]]; then
   fi
 fi
 
-if need fd-binary && ! pass_has --fd-binary && ! $PRINT_ONLY && hexis_can_prompt; then
-  echo "  Vanilla Firedancer is published as source only, so this takes a binary you built"
-  echo "  for this host's CPU (git checkout <tag>; ./deps.sh; make -j)."
+FD_BINARY_WHAT="the vanilla Firedancer binary you built"
+if [[ "$CMD" == *" --bam"* ]] || { $FD_IS_BAM && [[ "$CMD" != *" --vanilla"* ]]; }; then
+  FD_BINARY_WHAT="the FireBAM binary you built"
 fi
-need fd-binary && ask_file --fd-binary "the vanilla Firedancer binary you built"
+if need fd-binary && ! pass_has --fd-binary && ! $PRINT_ONLY && hexis_can_prompt; then
+  if [[ "$FD_BINARY_WHAT" == *FireBAM* ]]; then
+    echo "  FireBAM is published as source only, so this takes a binary you built for this host's CPU"
+    echo "  from ${FD_BAM_REPO} (git checkout <tag>; ./deps.sh; make -j firedancer)."
+  else
+    echo "  Vanilla Firedancer is published as source only, so this takes a binary you built"
+    echo "  for this host's CPU (git checkout <tag>; ./deps.sh; make -j)."
+  fi
+fi
+need fd-binary && ask_file --fd-binary "$FD_BINARY_WHAT"
 if need identity && ! pass_has --identity && ! $PRINT_ONLY && hexis_can_prompt; then
   echo "  arise.sh checks the identity on the host against yours before it changes anything."
 fi

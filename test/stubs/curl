@@ -4,6 +4,7 @@
 # checksum file is made from whatever sits beside it, so the real verification
 # runs. Anything else fails the way an unreachable host does.
 #   STUB_YUCA_LATEST       tag the "latest release" API call answers with
+#   STUB_FIREBAM_LATEST / STUB_FIREBAM_RELEASES   the release list of jito-foundation/firebam
 #   STUB_YUCA_NO_CHECKSUMS 1: the release has no checksum file
 #   STUB_YUCA_BAD_SUM      1: the checksum file does not match the asset
 [[ -n "${STUB_LOG:-}" ]] && printf 'curl %s\n' "$*" >> "$STUB_LOG"
@@ -17,6 +18,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case "$url" in
+  https://api.github.com/repos/jito-foundation/firebam/releases\?*)
+    # The release list, laid out as the API prints it. STUB_FIREBAM_RELEASES has
+    # one release per line, newest first: "<tag>|<prerelease true/false>|<notes>".
+    # STUB_FIREBAM_LATEST is short for one mainnet-ready release.
+    rels="${STUB_FIREBAM_RELEASES:-}"
+    [[ -z "$rels" && -n "${STUB_FIREBAM_LATEST:-}" ]] && rels="${STUB_FIREBAM_LATEST}|false|This is a mainnet ready release."
+    [[ -n "$rels" ]] || exit 22
+    printf '[\n'
+    while IFS='|' read -r tag pre notes; do
+      [[ -n "$tag" ]] || continue
+      printf '  {\n    "tag_name": "%s",\n    "name": "%s",\n    "draft": false,\n    "prerelease": %s,\n    "assets": [\n\n    ],\n    "body": "%s"\n  },\n' "$tag" "$tag" "$pre" "$notes"
+    done <<<"$rels"
+    printf ']\n' ;;
   https://api.github.com/repos/*/releases/latest)
     [[ -n "${STUB_YUCA_LATEST:-}" ]] || exit 22
     printf '{\n  "tag_name": "%s",\n  "name": "x"\n}\n' "$STUB_YUCA_LATEST" ;;
