@@ -73,10 +73,15 @@ SKIP_SNAPSHOT_CHECK=true
 
 FD_TAG=""
 FD_BINARY=""
+FD_BUILD_TAG=""             # --fd-build: build this tag of the source on the host (FireBAM, vanilla)
+FD_BUILD_JOBS=""            # --fd-build-jobs; default: half the host's cores
+FD_BUILD_CC=""              # --fd-build-cc gcc|clang; default: gcc, or clang where the host's GCC is one Firedancer refuses
 FD_ASSET=""                  # picked from the host's CPU when empty
 FD_PREVIOUS=false
 FD_VANILLA=false            # --vanilla, or worked out from the config on the host
 FD_CONCORDE=false           # --concorde: the Concorde, on a host whose Firedancer is vanilla
+FD_BAM=false                # --bam, or worked out from the config on the host: FireBAM
+FD_BAM_URL=""               # --bam-url
 FD_YUCA=false               # --yuca, a FireYuca tag, or worked out from the config on the host
 YUCA_BUILDERS="${YUCA_BUILDERS:-}"   # --yuca-builders, or the environment
 YUCA_BUNDLE_STREAMS=""
@@ -147,6 +152,27 @@ Binary (stage, upgrade):
                                 Hexis, metrics on 127.0.0.1) plus the client's table.
                                 Needed with --fd-binary, or to take the newest release
                                 without naming it; a FireYuca --fd-tag says the same
+  --bam                         FireBAM: Jito's Firedancer with BAM (${FD_BAM_REPO}).
+                                Published as source only, like vanilla Firedancer: build
+                                it for this host's CPU (git checkout <tag>; ./deps.sh;
+                                make -j firedancer) and pass the result with --fd-binary.
+                                Set up as vanilla Firedancer plus a [tiles.bam] table
+                                beside the Block Engine's. Any cluster BAM runs on. A
+                                host staged this way is recognised by its config
+  --fd-build <tag>              With --bam or --vanilla: build that tag of the source on
+                                the host instead of taking a binary you built. The
+                                repository (${FD_BAM_REPO}, or ${FD_VANILLA_REPO})
+                                is cloned and built as the validator user in
+                                ${FD_DIR}/${FD_SRC_NAME}; root only installs build-essential
+                                when it is missing. The commit built is kept beside the
+                                binary. Asks first when a validator is running
+  --fd-build-jobs <n>           Cores the build may use (default: half of them)
+  --fd-build-cc <gcc|clang>     Compiler for the build. Default gcc; clang on a host whose
+                                GCC is ${FD_BROKEN_GCC}, which Firedancer's makefile refuses
+  --bam-url <url>               The BAM node, http://<host>[:port]; the port is
+                                ${FD_BAM_PORT} when none is given. Default: the node already in
+                                the config, else the one a Jito BAM validator.sh names,
+                                else Jito's address for the cluster (nearest node)
   --vanilla                    Vanilla Firedancer (firedancer-io/firedancer), not the
                                 Hexis Concorde. It is published as source only: build it
                                 for this host's CPU and pass the result with --fd-binary.
@@ -255,11 +281,16 @@ while [[ $# -gt 0 ]]; do
     --agave-service)    need_arg "$@"; AGAVE_SERVICE="$2"; shift 2 ;;
     --fd-tag)           need_arg "$@"; FD_TAG="$2"; shift 2 ;;
     --fd-binary)        need_arg "$@"; FD_BINARY="$2"; shift 2 ;;
+    --fd-build)         need_arg "$@"; FD_BUILD_TAG="$2"; shift 2 ;;
+    --fd-build-jobs)    need_arg "$@"; FD_BUILD_JOBS="$2"; shift 2 ;;
+    --fd-build-cc)      need_arg "$@"; FD_BUILD_CC="$2"; shift 2 ;;
     --fd-asset)         need_arg "$@"; FD_ASSET="$2"; shift 2 ;;
     --previous)         FD_PREVIOUS=true; shift ;;
     --vanilla)         FD_VANILLA=true; shift ;;
     --concorde)         FD_CONCORDE=true; shift ;;
     --yuca)             FD_YUCA=true; shift ;;
+    --bam)              FD_BAM=true; shift ;;
+    --bam-url)          need_arg "$@"; FD_BAM=true; FD_BAM_URL="$2"; shift 2 ;;
     --yuca-builders)    need_arg "$@"; YUCA_BUILDERS="$2"; shift 2 ;;
     --yuca-bundle-streams) need_arg "$@"; YUCA_BUNDLE_STREAMS="$2"; shift 2 ;;
     --fd-dir)           need_arg "$@"; FD_DIR="$2"; shift 2 ;;
@@ -361,18 +392,66 @@ if $FD_YUCA && { [[ -n "$FD_SIGNER" || -n "$FD_CONCORDE_TABLES" ]] || $FD_GENERA
   log_error "--hexis-signer, --generate-signer, --concorde-tables and the token ledger flags belong to the Hexis Concorde, not to FireYuca"
   exit 1
 fi
+# FireBAM is vanilla Firedancer's setup with the BAM table added: from here on
+# FD_VANILLA means "not the Concorde", and FD_BAM tells the two apart.
+if $FD_BAM; then
+  if $FD_YUCA || $FD_CONCORDE; then
+    log_error "Pass one of --bam, --yuca and --concorde"
+    exit 1
+  fi
+  if [[ -n "$FD_TAG" ]]; then
+    log_error "--fd-tag names a Hexis release. FireBAM has no prebuilt releases:"
+    log_error "  --fd-build <tag> builds ${FD_BAM_REPO} on the host, or build it yourself and pass --fd-binary <path>"
+    exit 1
+  fi
+  if [[ -n "$FD_BAM_URL" ]]; then
+    FD_BAM_URL=$(fd_bam_url "$FD_BAM_URL") || { log_error "--bam-url must be http(s)://<host>[:port]"; exit 1; }
+  fi
+  if $FD_NO_BLOCK_ENGINE; then
+    log_error "--bam does not go with --no-block-engine: FireBAM is set up with the Block Engine's"
+    log_error "  [tiles.bundle] beside [tiles.bam], as Jito's guide has it, and these scripts do not set up one without the other"
+    exit 1
+  fi
+  FD_VANILLA=true
+fi
 if [[ -n "$YUCA_BUILDERS" ]]; then yuca_check_builders "$YUCA_BUILDERS" || exit 1; fi
 if [[ -n "$YUCA_BUNDLE_STREAMS" ]]; then yuca_check_streams "$YUCA_BUNDLE_STREAMS" || exit 1; fi
 if $FD_VANILLA; then
   if [[ -n "$FD_TAG" ]]; then
     log_error "--fd-tag names a Hexis release. Vanilla Firedancer has no prebuilt releases:"
-    log_error "  build it (git checkout <tag>; ./deps.sh; make -j) and pass --fd-binary <path>"
+    log_error "  --fd-build <tag> builds it on the host, or build it yourself and pass --fd-binary <path>"
     exit 1
   fi
   if [[ -n "$FD_SIGNER" || -n "$FD_CONCORDE_TABLES" ]] || $FD_GENERATE_SIGNER || $FD_JUPITER_LEDGER_SET || $FD_OKX_LEDGER_SET; then
     log_error "--hexis-signer, --generate-signer, --concorde-tables and the token ledger flags belong to the Hexis Concorde, not to --vanilla"
     exit 1
   fi
+fi
+if [[ -n "$FD_BUILD_TAG" ]]; then
+  if [[ "$MODE" != "stage" && "$MODE" != "upgrade" ]]; then
+    log_error "--fd-build only goes with 'stage' and 'upgrade'"
+    exit 1
+  fi
+  if [[ ! "$FD_BUILD_TAG" =~ $RE_FD_SOURCE_TAG ]]; then
+    log_error "--fd-build takes a tag of the source repository, e.g. v26.11.4: $FD_BUILD_TAG"
+    exit 1
+  fi
+  if [[ -n "$FD_TAG" || -n "$FD_BINARY" ]] || $FD_PREVIOUS; then
+    log_error "Pass one of --fd-build, --fd-binary, --fd-tag and --previous"
+    exit 1
+  fi
+  if $FD_YUCA || $FD_CONCORDE; then
+    log_error "--fd-build builds FireBAM or vanilla Firedancer from source: FireYuca and the Concorde are released as binaries"
+    exit 1
+  fi
+fi
+if [[ -n "$FD_BUILD_CC" && "$FD_BUILD_CC" != "gcc" && "$FD_BUILD_CC" != "clang" ]]; then
+  log_error "--fd-build-cc is gcc or clang: $FD_BUILD_CC"
+  exit 1
+fi
+if [[ -n "$FD_BUILD_JOBS" && ! "$FD_BUILD_JOBS" =~ ^[1-9][0-9]{0,2}$ ]]; then
+  log_error "--fd-build-jobs must be a number of cores: $FD_BUILD_JOBS"
+  exit 1
 fi
 if $FD_PREVIOUS && [[ "$MODE" != "upgrade" ]]; then
   log_error "--previous only goes with 'upgrade'"
@@ -383,8 +462,8 @@ if [[ "$MODE" == "upgrade" ]]; then
     log_error "Pass either --previous or a release (--fd-tag, --fd-binary), not both"
     exit 1
   fi
-  if ! $FD_PREVIOUS && ! $FD_YUCA && [[ -z "$FD_TAG" && -z "$FD_BINARY" ]]; then
-    log_error "upgrade needs the release to move to: --fd-tag, --fd-binary, --previous, or --yuca for the newest FireYuca"
+  if ! $FD_PREVIOUS && ! $FD_YUCA && [[ -z "$FD_TAG" && -z "$FD_BINARY" && -z "$FD_BUILD_TAG" ]]; then
+    log_error "upgrade needs the release to move to: --fd-tag, --fd-binary, --fd-build, --previous, or --yuca for the newest FireYuca"
     exit 1
   fi
 fi
@@ -418,6 +497,29 @@ fi
 # remote, sol_write_file), come from lib/remote.sh. Root work goes through the
 # admin user; sol has no sudo.
 remote_init
+
+# fd_build_pick_cc — the compiler a build on the host uses: the one named with
+# --fd-build-cc, else gcc, else clang where the host's GCC is the release
+# Firedancer's makefile refuses.
+fd_build_pick_cc() {
+  local gcc_version
+  [[ -n "$FD_BUILD_CC" ]] && return 0
+  FD_BUILD_CC="gcc"
+  gcc_version=$(probe "gcc -dumpfullversion 2>/dev/null" | head -1)
+  if [[ "$gcc_version" == "$FD_BROKEN_GCC" ]]; then
+    FD_BUILD_CC="clang"
+    log_info "This host's GCC is ${gcc_version}, which Firedancer refuses to build with (a compiler bug): building with clang, as its makefile says to"
+  fi
+}
+
+# What to look at once a FireBAM host has caught up
+fd_bam_check_hint() {
+  log_info "Once it has caught up, check BAM (enabled, the node's url):"
+  log_info "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo ${FD_BIN} get-bam --config ${FD_CONFIG}'"
+  log_info "  ${SSH_CMD} ${SOL_HOST} \"curl -s http://127.0.0.1:${FD_METRICS_PORT}/metrics | grep -E '^bam_is_(enabled|healthy|stream_live)'\""
+  log_info "All three read 1 when it is connected. BAM connects only to a validator with leader slots"
+  log_info "coming up, so a host on its unstaked identity stays unconnected."
+}
 # Each remote script in this file sets its own error handling.
 REMOTE_STRICT=":"
 
@@ -627,6 +729,7 @@ echo "fd_version=\$(${FD_BIN} version 2>/dev/null | head -1)"
 echo "fd_config=\$(test -f ${FD_CONFIG} && echo yes || echo no)"
 echo "fd_arb=\$(if [ ! -r ${FD_CONFIG} ]; then echo unknown; elif grep -q '^\[arb\]' ${FD_CONFIG}; then echo yes; else echo no; fi)"
 echo "fd_yuca=\$(if [ ! -r ${FD_CONFIG} ]; then echo unknown; elif grep -q '^\[tiles\.yucacl\]' ${FD_CONFIG}; then echo yes; else echo no; fi)"
+echo "fd_bam=\$(if [ ! -r ${FD_CONFIG} ]; then echo unknown; elif grep -q '^\[tiles\.bam\]' ${FD_CONFIG}; then echo yes; else echo no; fi)"
 echo "fd_signer=\$(test -e ${FD_SIGNER_PATH} && echo yes || echo no)"
 echo "vsh=\$(test -f ${VALIDATOR_SH} && echo yes || echo no)"
 echo "agave_client=\$($(fd_agave_client_cmd "${VALIDATOR_SH}"))"
@@ -656,11 +759,19 @@ if ! $FD_YUCA && ! $FD_VANILLA && ! $FD_CONCORDE && [[ "$(fact fd_config)" == "y
   FD_YUCA=true
   log_info "${FD_CONFIG} has the Yuca client's table: this host has FireYuca, and is treated that way"
 fi
+# The same for FireBAM, known by its [tiles.bam] table
+if ! $FD_YUCA && ! $FD_VANILLA && ! $FD_CONCORDE && [[ "$(fact fd_config)" == "yes" && "$(fact fd_bam)" == "yes" && "$(fact fd_arb)" == "no" \
+      && -z "$FD_TAG" && -z "$FD_SIGNER" && -z "$FD_CONCORDE_TABLES" ]] && ! $FD_GENERATE_SIGNER; then
+  FD_BAM=true
+  FD_VANILLA=true
+  log_info "${FD_CONFIG} has a [tiles.bam] table: this host has FireBAM, and is treated that way"
+fi
 # The Firedancer the host has now, and the one this run is about
 FD_HOST_FLAVOR=""
 if [[ "$(fact fd_config)" == "yes" ]]; then
   if [[ "$(fact fd_arb)" == "yes" ]]; then FD_HOST_FLAVOR="concorde"
   elif [[ "$(fact fd_yuca)" == "yes" ]]; then FD_HOST_FLAVOR="yuca"
+  elif [[ "$(fact fd_bam)" == "yes" ]]; then FD_HOST_FLAVOR="bam"
   elif [[ "$(fact fd_arb)" == "no" ]]; then FD_HOST_FLAVOR="vanilla"; fi
 fi
 # FireYuca is set up the way vanilla Firedancer is, with the client's table
@@ -674,6 +785,8 @@ if ! $FD_VANILLA && ! $FD_CONCORDE && [[ "$(fact fd_config)" == "yes" && "$(fact
 fi
 if $FD_YUCA; then
   FD_FLAVOR_LABEL="$YUCA_FIRE_LABEL"
+elif $FD_BAM; then
+  FD_FLAVOR_LABEL="$FD_BAM_LABEL"
 elif $FD_VANILLA; then
   FD_FLAVOR_LABEL="$FD_VANILLA_LABEL"
 elif [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ -z "$FD_CONCORDE_TABLES" ]]; then
@@ -689,12 +802,13 @@ FD_SWITCH=""
 FD_WAS_LABEL=""
 FD_LEAVES_HEXIS=false       # the host had the Concorde and is given another Firedancer
 FD_WANT_FLAVOR="concorde"
-if $FD_YUCA; then FD_WANT_FLAVOR="yuca"; elif $FD_VANILLA; then FD_WANT_FLAVOR="vanilla"; fi
+if $FD_YUCA; then FD_WANT_FLAVOR="yuca"; elif $FD_BAM; then FD_WANT_FLAVOR="bam"; elif $FD_VANILLA; then FD_WANT_FLAVOR="vanilla"; fi
 if [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOUS && [[ -n "$FD_HOST_FLAVOR" && "$FD_HOST_FLAVOR" != "$FD_WANT_FLAVOR" ]]; then
   FD_SWITCH="to-${FD_WANT_FLAVOR}"
   case "$FD_HOST_FLAVOR" in
     concorde) FD_WAS_LABEL="$FD_CONCORDE_LABEL"; FD_LEAVES_HEXIS=true ;;
     yuca)     FD_WAS_LABEL="$YUCA_FIRE_LABEL" ;;
+    bam)      FD_WAS_LABEL="$FD_BAM_LABEL" ;;
     *)        FD_WAS_LABEL="$FD_VANILLA_LABEL" ;;
   esac
 fi
@@ -707,9 +821,22 @@ if $FD_YUCA && [[ "$MODE" == "stage" || "$MODE" == "upgrade" ]] && ! $FD_PREVIOU
   yuca_is_fire_tag "$FD_TAG" || { log_error "The newest release of ${YUCA_FIRE_REPO} has an unexpected tag: ${FD_TAG} — pass --fd-tag <tag>"; exit 1; }
   log_info "Newest FireYuca release: ${FD_TAG}"
 fi
-if [[ -n "$FD_SWITCH" && -z "$FD_TAG" && -z "$FD_BINARY" ]]; then
+# What is built on the host is FireBAM or vanilla Firedancer, whichever this run is about
+FD_BUILD_REPO=""
+if [[ -n "$FD_BUILD_TAG" ]]; then
+  if $FD_YUCA || ! $FD_VANILLA; then
+    log_error "--fd-build builds FireBAM or vanilla Firedancer from source: say which with --bam or --vanilla"
+    exit 1
+  fi
+  if $FD_BAM; then FD_BUILD_REPO="$FD_BAM_REPO"; else FD_BUILD_REPO="$FD_VANILLA_REPO"; fi
+fi
+# The release this run puts on the host, as it is named to the operator
+FD_NEW_NAME="${FD_TAG:-${FD_BUILD_TAG:+${FD_BUILD_TAG}, built on the host}}"
+[[ -z "$FD_NEW_NAME" && -n "$FD_BINARY" ]] && FD_NEW_NAME=$(basename "$FD_BINARY")
+if [[ -n "$FD_SWITCH" && -z "$FD_TAG" && -z "$FD_BINARY" && -z "$FD_BUILD_TAG" ]]; then
   log_error "${SOL_HOST} has ${FD_WAS_LABEL}. Moving it to ${FD_FLAVOR_LABEL} needs that binary:"
-  if $FD_VANILLA; then log_error "  build vanilla Firedancer for this host and pass --fd-binary <path>"
+  if $FD_BAM; then log_error "  --fd-build <tag> builds ${FD_BAM_REPO} on this host; or build it yourself and pass --fd-binary <path>"
+  elif $FD_VANILLA; then log_error "  --fd-build <tag> builds ${FD_VANILLA_REPO} on this host; or build it yourself and pass --fd-binary <path>"
   else log_error "  pass --fd-tag <Hexis release>, or --fd-binary <path>"; fi
   exit 1
 fi
@@ -750,6 +877,8 @@ IDENTITY_PUBKEY=$(grep -m1 -F "${AGAVE_IDENTITY}|" <<<"$KEY_INFO" | cut -d'|' -f
 
 # The binary systemd is running right now, for admin-RPC calls against it
 AGAVE_EXEC=$(grep -m1 -E '^[[:space:]]*exec[[:space:]]' <<<"$VSH" | awk '{print $2}' || true)
+# It comes from a file on the host and goes into a command run there
+[[ "$AGAVE_EXEC" =~ ^[A-Za-z0-9._/+-]+$ ]] || AGAVE_EXEC=""
 if [[ -n "$AGAVE_EXEC" && "$AGAVE_EXEC" != /* ]]; then
   AGAVE_EXEC=$(probe "p=\$(grep -m1 '^PATH=' ${VALIDATOR_SH} | sed 's/^PATH=//'); PATH=\"\${p:-\$PATH}\" command -v ${AGAVE_EXEC} || true")
 fi
@@ -769,7 +898,7 @@ HAS_AGAVE=true
 [[ "$(fact agave_client)" == "no" ]] && HAS_AGAVE=false
 # The system.sh goals for this host: the Firedancer this run is about, and the
 # client behind validator.sh, which is where a rollback goes.
-case "$FD_WANT_FLAVOR" in yuca) FD_GOAL="fireyuca" ;; vanilla) FD_GOAL="vanilla" ;; *) FD_GOAL="firedancer" ;; esac
+case "$FD_WANT_FLAVOR" in yuca) FD_GOAL="fireyuca" ;; bam) FD_GOAL="firebam" ;; vanilla) FD_GOAL="vanilla" ;; *) FD_GOAL="firedancer" ;; esac
 case "$SOURCE" in hexis) BACK_GOAL="hexis" ;; yuca) BACK_GOAL="agaveyuca" ;; jito) BACK_GOAL="jito" ;; *) BACK_GOAL="agave" ;; esac
 [[ "$(fact agave_active)" == "active" ]] && RUNNING="${SOURCE_LABEL} (${AGAVE_SERVICE}.service)"
 [[ "$(fact fd_active)" == "active" ]] && RUNNING="Firedancer (firedancer.service)"
@@ -787,6 +916,8 @@ if [[ "$MODE" == "status" ]]; then
   echo "  Staged release:  ${FD_DIR}: $(fact fd_release) $(fact fd_version)"
   if $FD_YUCA; then
     echo "  Staged config:   $(fact fd_config) (FireYuca)   unit: $(fact fd_unit)"
+  elif $FD_BAM; then
+    echo "  Staged config:   $(fact fd_config) (FireBAM)   unit: $(fact fd_unit)"
   elif $FD_VANILLA; then
     echo "  Staged config:   $(fact fd_config) (vanilla Firedancer)   unit: $(fact fd_unit)"
   else
@@ -978,8 +1109,11 @@ set -e
 # nothing about an Agave validator started some other way: under another unit,
 # or by hand. Starting Firedancer beside one would put two validators on one
 # identity, so this stops here, before anything has been changed.
+# (pgrep -x compares the 15 characters the kernel keeps of a process name,
+# which is all of "agave-validator" and all but the last of "solana-validator".)
+command -v pgrep >/dev/null || { echo "pgrep is missing: cannot tell whether another validator is running. Nothing has been changed."; exit 1; }
 other_validators=""
-for pid in \$(pgrep -x 'agave-validator|solana-validator' 2>/dev/null); do
+for pid in \$(pgrep -x 'agave-validator|solana-validato' 2>/dev/null); do
   case "\$(cat /proc/\$pid/cgroup 2>/dev/null)" in
     */${AGAVE_SERVICE}.service*) ;;
     *) other_validators="\$other_validators \$pid" ;;
@@ -1085,6 +1219,7 @@ SCRIPT
     log_info "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo ${FD_BIN} get-yucacl --config ${FD_CONFIG}'"
     log_info "They come up only for an identity and an address the Yuca team has listed."
   fi
+  $FD_BAM && fd_bam_check_hint
   $USES_JAG_SNAP && log_info "jag-snap is stopped and ${JAG_SNAP_PORT}/tcp is closed: this host no longer serves snapshots."
   $HAS_AGAVE && log_info "Back to ${SOURCE_LABEL}: $(system_cmd "$BACK_GOAL")"
   exit 0
@@ -1125,7 +1260,8 @@ if [[ "$MODE" == "rollback" ]]; then
   WAIT_STEP=""
   if [[ "$(fact fd_active)" == "active" ]] && ! $NOW; then
     log_info "Waiting for a window with no leader slot within ${MIN_IDLE_TIME} minutes"
-    WAIT_STEP="${FD_BIN} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))"
+    log_info "  Firedancer says nothing while it waits. A leader slot due sooner than that is let through first."
+    WAIT_STEP=$(fd_render_wait "${FD_BIN} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))")
   fi
 
   root_script <<SCRIPT
@@ -1134,6 +1270,13 @@ ${WAIT_STEP}
 $(perch_maint_cmd "$SOL_USER" "$PERCH_DEADLINE_FIREDANCER" root)
 systemctl stop firedancer || true
 systemctl disable firedancer >/dev/null 2>&1 || true
+# Agave is about to start on the same identity: not beside a Firedancer that
+# did not stop, or one that was started outside the unit.
+if systemctl is-active --quiet firedancer || pgrep -x 'firedancer|fdctl' >/dev/null 2>&1; then
+  echo "Firedancer is still running after the stop (systemctl status firedancer; pgrep -a firedancer)."
+  echo "${AGAVE_SERVICE}.service was not started: two validators would run one identity. Stop it, then run this again."
+  exit 1
+fi
 echo "firedancer.service stopped and disabled"
 
 # Agave needs the memory Firedancer reserved as huge pages
@@ -1199,6 +1342,7 @@ fd_restart_onto() {
     case "$FD_HOST_FLAVOR" in
       concorde) back_hint="Back to the Concorde: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --fd-tag <Hexis release>" ;;
       yuca)     back_hint="Back to FireYuca: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --yuca" ;;
+      bam)      back_hint="Back to FireBAM: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --bam --fd-binary <path>" ;;
       *)        back_hint="Back to vanilla Firedancer: $0 upgrade --host ${SSH_HOST} --ssh-key ${SSH_KEY} --vanilla --fd-binary <path>" ;;
     esac
   fi
@@ -1238,7 +1382,9 @@ fd_restart_onto() {
 
   if [[ "$(fact fd_active)" == "active" ]] && ! $NOW; then
     log_info "Waiting for a window with no leader slot within ${MIN_IDLE_TIME} minutes"
-    wait_step="test -x ${wait_bin} && ${wait_bin} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))"
+    log_info "  Firedancer says nothing while it waits. A leader slot due sooner than that is let through first."
+    wait_step="test -x ${wait_bin}
+$(fd_render_wait "${wait_bin} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))")"
   fi
   local log_path
   log_path=$(fd_toml_get "$(probe "cat ${FD_CONFIG}")" "path")
@@ -1275,6 +1421,7 @@ SCRIPT
     log_info "Once it has caught up, check the builder sessions (both should be healthy):"
     log_info "  ${SSH_CMD} -t ${ADMIN_HOST} 'sudo ${FD_BIN} get-yucacl --config ${FD_CONFIG}'"
   fi
+  $FD_BAM && fd_bam_check_hint
   log_info "${back_hint}"
 }
 
@@ -1348,7 +1495,8 @@ log_info "Host: $(fact model), $(fact mem_gib) GiB RAM, glibc $(fact glibc)"
 if $FD_VANILLA && ! $FD_YUCA; then
   # Built by the operator: whether it runs here is found out when it is run,
   # right after the upload and before anything else is changed.
-  log_info "Build: vanilla Firedancer${FD_BINARY:+, from ${FD_BINARY}}"
+  if $FD_BAM; then log_info "Build: FireBAM${FD_BINARY:+, from ${FD_BINARY}}${FD_BUILD_TAG:+ ${FD_BUILD_TAG}, to be built on this host from github.com/${FD_BUILD_REPO}}"
+  else log_info "Build: vanilla Firedancer${FD_BINARY:+, from ${FD_BINARY}}${FD_BUILD_TAG:+ ${FD_BUILD_TAG}, to be built on this host from github.com/${FD_BUILD_REPO}}"; fi
 else
   # The Concorde and FireYuca name their builds alike: generic AVX2, zen4, zen5
   if [[ -z "$FD_ASSET" ]]; then
@@ -1467,6 +1615,36 @@ if ! $FD_NO_BLOCK_ENGINE; then
   fi
 fi
 
+# --- The BAM node (FireBAM) ---------------------------------------------------
+# The one given; else the one already in the Firedancer config; else the one a
+# Jito BAM validator.sh names, with FireBAM's port; else Jito's address for the
+# cluster, which routes to the nearest node.
+FDC_BAM_URL=""
+if $FD_BAM; then
+  if $FD_NO_BLOCK_ENGINE; then
+    log_error "FireBAM is set up with the Block Engine's [tiles.bundle] beside [tiles.bam], and this host has no"
+    log_error "  Block Engine settings to carry over: pass --block-engine-url <url> and --commission-bps <bps>"
+    exit 1
+  fi
+  BAM_FROM="given"
+  FDC_BAM_URL="$FD_BAM_URL"
+  if [[ -z "$FDC_BAM_URL" && "$(fact fd_bam)" == "yes" ]]; then
+    FDC_BAM_URL=$(fd_bam_url "$(fd_cfg_bam_url "$(probe "cat ${FD_CONFIG}")")" || true)
+    BAM_FROM="carried over from ${FD_CONFIG}"
+  fi
+  if [[ -z "$FDC_BAM_URL" ]]; then
+    FDC_BAM_URL=$(fd_bam_url "$(fd_vsh_flag "$VSH" "--bam-url")" || true)
+    BAM_FROM="the node in ${VALIDATOR_SH}, on FireBAM's port"
+  fi
+  if [[ -z "$FDC_BAM_URL" ]]; then
+    FDC_BAM_URL=$(fd_bam_default_url "$FDC_GENESIS_HASH") || {
+      log_error "Jito has no BAM address for this cluster (genesis ${FDC_GENESIS_HASH:0:8}…): pass --bam-url <url>"
+      exit 1
+    }
+    BAM_FROM="Jito's address for the cluster, which routes to the nearest node"
+  fi
+fi
+
 # Shred receivers
 if $FD_SHRED_DESTS_SET; then
   FDC_SHRED_DESTS="$FD_SHRED_DESTS"
@@ -1482,6 +1660,8 @@ if $FD_VANILLA; then
   FDC_METRICS_ADDR="${FD_METRICS_ADDR:-127.0.0.1}"
 else
   FDC_METRICS_ADDR="${FD_METRICS_ADDR:-$(fact ip)}"
+  # The host's own answer, on its way into config.toml
+  [[ -n "$FD_METRICS_ADDR" || "$FDC_METRICS_ADDR" =~ ^[0-9.]{7,15}$ ]] || FDC_METRICS_ADDR=""
 fi
 if [[ -z "$FDC_METRICS_ADDR" ]]; then
   log_error "Could not work out this host's IPv4 — pass --metrics-address"
@@ -1539,6 +1719,11 @@ elif [[ "$(fact fd_signer)" == "yes" ]]; then
   SIGNER_FROM="keep"
 elif [[ -n "$ARB_CONFIG_TEXT" ]]; then
   SIGNER_FROM=$(fd_toml_get "$ARB_CONFIG_TEXT" "signer_path")
+  # Read from a file the validator user owns, and handed to root's install
+  if [[ -n "$SIGNER_FROM" && ! "$SIGNER_FROM" =~ $RE_PATH ]]; then
+    log_error "signer_path in the arb config on ${SOL_HOST} is not a plain absolute path — pass --hexis-signer <signing_key.json>"
+    exit 1
+  fi
 fi
 if [[ -z "$SIGNER_FROM" ]]; then
   log_error "No arb signer: ${SOURCE_LABEL} has none to reuse. Pass --hexis-signer <signing_key.json>,"
@@ -1586,12 +1771,12 @@ fi
 echo ""
 if [[ "$MODE" == "upgrade" ]]; then
   if [[ -n "$FD_SWITCH" ]]; then
-    log_info "Plan for ${SOL_HOST} (${FD_WAS_LABEL} ${OLD_RELEASE} -> ${FD_FLAVOR_LABEL} ${FD_TAG:-$(basename "$FD_BINARY")}; settings from ${VALIDATOR_SH}):"
+    log_info "Plan for ${SOL_HOST} (${FD_WAS_LABEL} ${OLD_RELEASE} -> ${FD_FLAVOR_LABEL} ${FD_NEW_NAME}; settings from ${VALIDATOR_SH}):"
   else
-    log_info "Plan for ${SOL_HOST} (Firedancer ${OLD_RELEASE} -> ${FD_TAG:-$(basename "$FD_BINARY")}; settings from ${VALIDATOR_SH}):"
+    log_info "Plan for ${SOL_HOST} (Firedancer ${OLD_RELEASE} -> ${FD_NEW_NAME}; settings from ${VALIDATOR_SH}):"
   fi
 else
-  FD_PLAN_TO=$(if $FD_YUCA; then echo "FireYuca"; elif $FD_VANILLA; then echo "$FD_VANILLA_LABEL"; else echo "Firedancer with the Concorde"; fi)
+  FD_PLAN_TO=$(if $FD_YUCA; then echo "FireYuca"; elif $FD_BAM; then echo "FireBAM"; elif $FD_VANILLA; then echo "$FD_VANILLA_LABEL"; else echo "Firedancer with the Concorde"; fi)
   if $HAS_AGAVE; then
     log_info "Plan for ${SOL_HOST} (${SOURCE_LABEL} -> ${FD_PLAN_TO}):"
   else
@@ -1631,6 +1816,10 @@ if $FD_VANILLA; then
     log_info "  Bundle streams: ${FDC_YUCA_STREAMS:-left to the build default}"
     [[ -z "$FDC_BUNDLE_URL" ]] && log_warn "                  With no Block Engine the builder builds from its own TPU only: no bundles, no tips"
     log_info "  Arb:            none — FireYuca has no Hexis arb. No signer, no Control port"
+  elif $FD_BAM; then
+    log_info "  BAM node:       ${FDC_BAM_URL}  (${BAM_FROM})"
+    log_info "                  outbound TCP ${FD_BAM_PORT}-$((FD_BAM_PORT + 1)) only; nothing listens"
+    log_info "  Arb:            none — FireBAM has no Hexis arb. No signer, no Control port"
   else
     log_info "  Arb:            none — vanilla Firedancer. No signer, no Control port"
   fi
@@ -1681,7 +1870,13 @@ if $DRY_RUN; then
     fd_render_unit "$FD_BIN" "$FD_CONFIG" "$AGAVE_SERVICE" off
   fi
   echo ""
-  [[ "$MODE" == "upgrade" ]] && fd_restart_onto "$OLD_RELEASE" "${FD_TAG:-$(basename "$FD_BINARY")}"
+  if [[ -n "$FD_BUILD_TAG" ]]; then
+    echo "[DRY RUN] would build ${FD_BUILD_REPO} ${FD_BUILD_TAG} on ${SOL_HOST} as ${SOL_USER}, in ${FD_DIR}/${FD_SRC_NAME}/${FD_BUILD_REPO##*/}:"
+    fd_build_pick_cc
+    fd_render_build "$FD_BUILD_REPO" "$FD_BUILD_TAG" "${FD_DIR}/${FD_SRC_NAME}/${FD_BUILD_REPO##*/}" "$FD_DIR" "$FD_BUILD_JOBS" "$FD_BUILD_CC"
+    echo ""
+  fi
+  [[ "$MODE" == "upgrade" ]] && fd_restart_onto "$OLD_RELEASE" "$FD_NEW_NAME"
   echo "[DRY RUN] nothing was changed on ${SOL_HOST}"
   exit 0
 fi
@@ -1724,14 +1919,47 @@ echo "active again: \$(readlink firedancer)"
 SCRIPT
 }
 
-if [[ -n "$FD_BINARY" ]]; then
-  remote "mkdir -p ${FD_DIR}/releases && chmod 750 ${FD_DIR}"
-  sol_write_file "${FD_DIR}/firedancer.incoming" 755 < "$FD_BINARY"
+# --- Built on the host (--fd-build) --------------------------------------------
+# The source is cloned and built as the validator user. Root is used for one
+# thing, and only when it is missing: the compiler package the build needs.
+if [[ -n "$FD_BUILD_TAG" ]]; then
+  FD_SRC="${FD_DIR}/${FD_SRC_NAME}/${FD_BUILD_REPO##*/}"
+  if [[ "$(fact agave_active)" == "active" || "$(fact fd_active)" == "active" ]]; then
+    log_warn "${RUNNING} is running on ${SOL_HOST}. The build takes ${FD_BUILD_JOBS:-half} of its cores, at low priority,"
+    log_warn "for some tens of minutes. On a host that is voting, that can cost vote credits and slots."
+    confirm "Build ${FD_BUILD_REPO} ${FD_BUILD_TAG} on ${SOL_HOST} now?" || { log_info "Nothing changed"; exit 0; }
+  fi
+  fd_build_pick_cc
+  FD_BUILD_PKGS="build-essential git"
+  [[ "$FD_BUILD_CC" == "clang" ]] && FD_BUILD_PKGS+=" clang"
+  if [[ "$(probe "dpkg -s ${FD_BUILD_PKGS} >/dev/null 2>&1 && echo yes")" != "yes" ]]; then
+    log_info "Installing the packages the build needs (${FD_BUILD_PKGS// /, })"
+    root_script <<SCRIPT
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y ${FD_BUILD_PKGS}
+SCRIPT
+  fi
+  log_info "Building ${FD_BUILD_REPO} ${FD_BUILD_TAG} on ${SOL_HOST} (source and build stay in ${FD_SRC})"
+  remote "mkdir -p ${FD_DIR}/releases ${FD_DIR}/${FD_SRC_NAME} && chmod 750 ${FD_DIR}"
+  if ! fd_render_build "$FD_BUILD_REPO" "$FD_BUILD_TAG" "$FD_SRC" "$FD_DIR" "$FD_BUILD_JOBS" "$FD_BUILD_CC" | sol_script; then
+    log_error "The build did not finish — nothing of the running setup has been changed"
+    log_error "  The compiler output is on the host: ${FD_SRC}/.arise-build.log"
+    remote "rm -f ${FD_DIR}/firedancer.incoming ${FD_DIR}/firedancer.incoming.source" || true
+    exit 1
+  fi
+fi
+
+if [[ -n "$FD_BINARY" || -n "$FD_BUILD_TAG" ]]; then
+  if [[ -n "$FD_BINARY" ]]; then
+    remote "mkdir -p ${FD_DIR}/releases && chmod 750 ${FD_DIR}"
+    sol_write_file "${FD_DIR}/firedancer.incoming" 755 < "$FD_BINARY"
+  fi
 
   NEW_VERSION=$(probe "${FD_DIR}/firedancer.incoming version 2>/dev/null | head -1")
   if [[ -z "$NEW_VERSION" ]]; then
-    log_error "The uploaded binary does not run on this host — nothing has been changed"
-    log_error "  local file: ${FD_BINARY}"
+    log_error "The ${FD_BUILD_TAG:+built}${FD_BINARY:+uploaded} binary does not run on this host — nothing has been changed"
+    [[ -n "$FD_BINARY" ]] && log_error "  local file: ${FD_BINARY}"
     WHY=$(probe "${FD_DIR}/firedancer.incoming version 2>&1 | head -5; echo \"exit code \${PIPESTATUS[0]}\"")
     if [[ -z "$WHY" ]]; then
       log_error "  no response from ${SOL_HOST} — the SSH connection probably dropped. Re-run once it is back"
@@ -1743,13 +1971,19 @@ if [[ -n "$FD_BINARY" ]]; then
     else
       log_error "  (an Illegal instruction means the build is for a newer CPU — try --fd-asset firedancer-linux-amd64)"
     fi
-    remote "rm -f ${FD_DIR}/firedancer.incoming"
+    remote "rm -f ${FD_DIR}/firedancer.incoming ${FD_DIR}/firedancer.incoming.source"
     exit 1
   fi
   RELEASE_NAME="${FD_TAG:-${NEW_VERSION%% *}}"
+  # A build made here is named by its tag. FireBAM's says which it is, so it
+  # never shares a directory with vanilla Firedancer built at the same tag.
+  if [[ -n "$FD_BUILD_TAG" ]]; then
+    RELEASE_NAME="$FD_BUILD_TAG"
+    $FD_BAM && RELEASE_NAME="${FD_BUILD_TAG}+firebam"
+  fi
   # Becomes a directory name on the host. What a binary says about itself is not
   # always a plain version, so fall back on a name made from the file's checksum.
-  [[ "$RELEASE_NAME" =~ $RE_RELEASE_TAG ]] || RELEASE_NAME="build-$(sha256_local "$FD_BINARY" | cut -c1-12)"
+  [[ "$RELEASE_NAME" =~ $RE_RELEASE_TAG || -z "$FD_BINARY" ]] || RELEASE_NAME="build-$(sha256_local "$FD_BINARY" | cut -c1-12)"
   log_info "Staging ${RELEASE_NAME} (${NEW_VERSION})"
   STAGED_RELEASE="$RELEASE_NAME"
 
@@ -1760,6 +1994,8 @@ set -e
 cd ${FD_DIR}
 mkdir -p "releases/${RELEASE_NAME}"
 mv firedancer.incoming "releases/${RELEASE_NAME}/firedancer"
+# What a build made on the host was built from: repository, tag and commit
+if [ -f firedancer.incoming.source ]; then mv firedancer.incoming.source "releases/${RELEASE_NAME}/SOURCE"; else rm -f "releases/${RELEASE_NAME}/SOURCE"; fi
 # Remembered for 'upgrade --previous'
 was="\$(readlink firedancer 2>/dev/null | sed -e 's|^releases/||' -e 's|/firedancer\$||')"
 if [ -n "\$was" ] && [ "\$was" != "${RELEASE_NAME}" ]; then echo "\$was" > ${FD_PREVIOUS_FILE}; fi
@@ -1768,7 +2004,7 @@ mv -T .firedancer.next firedancer
 echo "active: \$(readlink firedancer)"
 SCRIPT
 elif [[ -z "$(fact fd_release)" ]]; then
-  log_error "No Firedancer binary on ${SOL_HOST} yet — pass --fd-tag or --fd-binary"
+  log_error "No Firedancer binary on ${SOL_HOST} yet — pass --fd-tag, --fd-binary or --fd-build"
   exit 1
 else
   log_info "Keeping the staged binary: $(fact fd_release) ($(fact fd_version))"
@@ -1785,7 +2021,7 @@ case "$SIGNER_FROM" in
   upload)   SIGNER_STEP="install -o root -g root -m 0600 ${FD_SIGNER_PATH}.incoming ${FD_SIGNER_PATH} && rm -f ${FD_SIGNER_PATH}.incoming" ;;
   generate) SIGNER_STEP="test -e ${FD_SIGNER_PATH} || ${FD_BIN} keys new ${FD_SIGNER_PATH}; chown root:root ${FD_SIGNER_PATH}; chmod 0600 ${FD_SIGNER_PATH}" ;;
   keep)     SIGNER_STEP="true" ;;
-  *)        SIGNER_STEP="install -o root -g root -m 0600 ${SIGNER_FROM} ${FD_SIGNER_PATH}" ;;
+  *)        SIGNER_STEP="install -o root -g root -m 0600 -- ${SIGNER_FROM} ${FD_SIGNER_PATH}" ;;
 esac
 
 SIGNER_REPORT="echo \"arb signer: \$(${FD_BIN} keys pubkey ${FD_SIGNER_PATH} 2>/dev/null || echo unreadable)\""
@@ -1827,6 +2063,9 @@ while IFS= read -r line; do log_info "  $(sed -E 's/^ +//; s/ +/ /g' <<<"$line")
 HUGE_PAGE_OUTLOOK=$(huge_page_outlook "$(required_gigantic_pages "$CHECK")")
 LOCKED_GIB=$(grep -m1 "Total Memory Locked" <<<"$CHECK" | grep -oE '[0-9]+ GiB' | head -1 | grep -oE '[0-9]+' || true)
 MEM_GIB=$(fact mem_gib)
+# Read from the host and used in arithmetic below, where bash would evaluate
+# anything that is not a number
+[[ "$MEM_GIB" =~ ^[0-9]{1,6}$ ]] || MEM_GIB=""
 if [[ -n "$LOCKED_GIB" && -n "$MEM_GIB" ]]; then
   if (( LOCKED_GIB + 16 > MEM_GIB )); then
     log_error "Firedancer locks ${LOCKED_GIB} GiB and this host has ${MEM_GIB} GiB — it will not start"

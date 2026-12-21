@@ -23,25 +23,28 @@ if [[ -z "${NO_COLOR:-}" ]] && { [[ "${FORCE_COLOR:-}" == "1" ]] || [[ -t 1 && "
   UI_COLOR=true
 fi
 if $UI_COLOR; then
-  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
-  BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+  RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; NC=$'\033[0m'
 else
   RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; DIM=''; NC=''
 fi
 
+# A message is printed as it is: a backslash in it is a backslash. Messages
+# carry text read from the host (a release name, a path, an error), and that
+# text must not be able to move the cursor or rewrite a line.
 # A "Step N: ..." line is a heading in a long run: in colour it stands apart,
 # so the place a run has reached can be found by eye. Without colour it is an
 # ordinary [INFO] line, as it always was.
 log_info() {
   if $UI_COLOR && [[ "${1:-}" == "Step "* ]]; then
     echo ""
-    echo -e "${BOLD}${CYAN}▸ $*${NC}"
+    printf '%s\n' "${BOLD}${CYAN}▸ $*${NC}"
   else
-    echo -e "${GREEN}[INFO]${NC}  $*"
+    printf '%s\n' "${GREEN}[INFO]${NC}  $*"
   fi
 }
-log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
+log_warn()  { printf '%s\n' "${YELLOW}[WARN]${NC}  $*"; }
+log_error() { printf '%s\n' "${RED}[ERROR]${NC} $*"; }
 # ui_can_select — true when a list can be drawn and moved through: a real
 # terminal on both ends. A pipe, or the stand-in terminal the tests use, gets a
 # typed answer instead.
@@ -109,12 +112,13 @@ need_arg() { [[ $# -ge 2 ]] || { log_error "$1 requires a value"; usage; }; }
 # arise.sh describes what a host should be, so changing its client or version
 # means running it again with the flags it was given before. It writes them to
 # ARISE_FLAGS_NAME in the validator user's home at the end of a run, one
-# "--flag [value]" per line, and system.sh reads them back to print the command.
+# "--flag [value]" per line, and system.sh reads them back to build the command.
 #
 # Left out, always: credentials, paths to files on the operator's machine, how
 # the host is reached (system.sh is told that itself), and what only applied to
 # the one run. The validator user owns the file and can change it, so what is
-# read back is checked line by line and is only ever printed, never run.
+# read back is checked line by line, and system.sh runs a command built from it
+# only after the operator has seen it at a terminal and said yes.
 # ---------------------------------------------------------------------------
 ARISE_FLAGS_NAME=".arise-flags"
 RE_ARISE_FLAG='^--[a-z][a-z0-9-]*$'
@@ -165,7 +169,9 @@ arise_flags_command() {
     [[ "$flag" =~ $RE_ARISE_FLAG ]] || continue
     [[ "$ARISE_FLAGS_NOT_KEPT" == *" $flag "* ]] && continue
     if [[ "$line" == *" "* ]]; then
-      [[ "${line#* }" =~ $RE_ARISE_FLAG_VALUE ]] || continue
+      # A value that starts with '-' would be read as a flag of its own, and
+      # so get round the list of flags that are never kept.
+      [[ "${line#* }" =~ $RE_ARISE_FLAG_VALUE && "${line#* }" != -* ]] || continue
     fi
     out+="${out:+ }${line}"
   done <<<"$1"
@@ -277,7 +283,8 @@ fi
 # system.sh is the only entry point, and it hands each step to the script that
 # owns it. Run from system.sh, the host is named the way the operator named it.
 system_cmd() {
-  local out="./system.sh${1:+ $1}"
+  # An installed copy is run as 'arise' and says so through ARISE_CMD
+  local out="${ARISE_CMD:-./system.sh}${1:+ $1}"
   if [[ -n "${SYSTEM_SHOWN_ARGS:-}" ]]; then
     out+=" ${SYSTEM_SHOWN_ARGS}"
   else
@@ -298,6 +305,7 @@ hexis_can_prompt() {
 # an earlier line for the same name. The file is only ever readable by its owner.
 hexis_save_credential() {
   local name="$1" value="$2" tmp
+  [[ -d "$(dirname "$HEXIS_ENV_FILE")" ]] || (umask 077; mkdir -p "$(dirname "$HEXIS_ENV_FILE")") || return 1
   tmp=$(mktemp "${HEXIS_ENV_FILE}.XXXXXX") || return 1
   if [[ -f "$HEXIS_ENV_FILE" ]]; then
     grep -v -E "^[[:space:]]*(export[[:space:]]+)?${name}=" "$HEXIS_ENV_FILE" > "$tmp" || true
@@ -450,7 +458,8 @@ hexis_validate_settings() {
   if [[ ! "$HEXIS_CONTROL_BIND" =~ ^[0-9A-Za-z.:-]+:[0-9]{1,5}$ ]]; then
     log_error "--hexis-control-bind must look like 0.0.0.0:18082: ${HEXIS_CONTROL_BIND}"; ok=false
   fi
-  if [[ ! "$HEXIS_CONTROL_ALLOW" =~ ^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$ || "$HEXIS_CONTROL_ALLOW" == */0 ]]; then
+  if [[ ! "$HEXIS_CONTROL_ALLOW" =~ ^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$ ]] \
+     || [[ "$HEXIS_CONTROL_ALLOW" == */* && $((10#${HEXIS_CONTROL_ALLOW##*/})) -eq 0 ]]; then
     log_error "--hexis-control-allow must be one IP or a CIDR narrower than /0: ${HEXIS_CONTROL_ALLOW}"; ok=false
   fi
   $ok

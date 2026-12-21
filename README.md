@@ -15,9 +15,40 @@ You run one script, `./system.sh`. It looks at the host, tells you what it runs 
 
 **This is experimental software that formats disks, hardens SSH and restarts validators.** Read [Before you run it](#before-you-run-it) first, and try testnet before mainnet.
 
+## Security
+
+You are about to point this at a server that holds your validator's keys, so here is what you are trusting, in one screen. The full account is [docs/security-model.md](docs/security-model.md).
+
+- **It is bash you can read.** Five scripts and four libraries, no binary, no daemon, nothing installed on your machine but the scripts themselves. Nothing is reported to anyone: your machine talks to your server, and to GitHub for a release.
+- **Your keys go to your server and nowhere else.** The staked identity is streamed over SSH and created mode 600; the sudo password travels on SSH stdin. Neither is an argument, a temporary file or a line in a log, on either end.
+- **The validator account is kept away from root.** `sol` runs the validator with no sudo; a separate admin user does the system work. SSH is key-only with root login off, the firewall opens SSH and the validator's ports, and RPC stays on localhost. On a Firedancer host this is weaker, because Firedancer starts as root: [the model says how](docs/security-model.md#a-firedancer-host).
+- **The server is not trusted by your machine.** Everything read back from a host is checked for its shape before it is used, nothing a host prints is run here, and a command built from what a host recorded is shown to you before it runs.
+- **Nothing from the network is piped into a shell.** Every download is listed with how it is checked, including the ones that are not: [SECURITY.md](SECURITY.md#what-is-downloaded-and-how-it-is-checked).
+- **Releases can be verified.** Tags are signed, and each release tarball has a SHA-256 and a build provenance attestation: [how to check a copy](SECURITY.md#getting-a-copy-you-can-trust).
+- **It has been reviewed line by line, and the findings are published**, the ones that were not flattering included: [what was found and fixed](docs/security-model.md#review), and [what it still does not protect against](docs/security-model.md#known-limits).
+
+Found a problem? Report it privately: [SECURITY.md](SECURITY.md#reporting-a-vulnerability).
+
+## Install
+
+```bash
+git clone https://github.com/TheChimpions/arise && cd arise
+git tag -v v<version> && git checkout v<version>     # a signed release, not whatever main is
+./system.sh --version
+```
+
+or, with Homebrew (macOS and Linux), which installs the same release as the command `arise`:
+
+```bash
+brew tap thechimpions/arise https://github.com/TheChimpions/arise
+brew install arise
+```
+
+The examples below say `./system.sh`; with Homebrew, read `arise`. Verifying a download, and the release tarball without git, are in [SECURITY.md](SECURITY.md#getting-a-copy-you-can-trust).
+
 ## Quick start
 
-You need, on your machine: this checkout, an SSH key the server accepts, and your `staked_identity.json` (with its vote account already created). On the server: Ubuntu 24.04 or compatible, NVMe drives for the ledger and accounts, and a login with root or sudo (usually `root` on a new server).
+You need, on your machine: the scripts (above), an SSH key the server accepts, and your `staked_identity.json` (with its vote account already created). On the server: Ubuntu 24.04 or compatible, NVMe drives for the ledger and accounts, and a login with root or sudo (usually `root` on a new server).
 
 **A new server**
 
@@ -71,7 +102,8 @@ The goal names the client the host should end up running. On a new server it set
 | `agave` | Plain Agave | Built on the server from `anza-xyz/agave`. No Block Engine or tips |
 | `agaveyuca` | AgaveYuca: Jito with the Yuca leader client | Public release of `yuca-gg/agaveyuca`, checksum verified. No BAM |
 | `fireyuca` | FireYuca: Firedancer with the Yuca leader client | Public release of `yuca-gg/fireyuca`, checksum verified |
-| `vanilla` | Vanilla Firedancer | A binary you built from `firedancer-io/firedancer`, which publishes source only |
+| `vanilla` | Vanilla Firedancer | A binary you built from `firedancer-io/firedancer`, which publishes source only; `--tag <tag>` builds it on the server instead |
+| `firebam` | FireBAM: Jito's Firedancer with [BAM](https://bam.dev/validators/#firebam) | Built on the server from `jito-foundation/firebam`, which publishes source only. `-- --fd-binary` takes a build of yours instead |
 | `hexis` | Jito with the Hexis arb client | Private Hexis release. Mainnet only |
 | `firedancer` | Firedancer with the Hexis Concorde | Private Hexis release. Mainnet only |
 | `upgrade` | Whatever the host runs now | The newest release of it |
@@ -110,6 +142,8 @@ Separately, the validator publishes the cluster metrics the Solana Foundation De
 
 The full list of what the scripts trust, check and change is in [docs/security-model.md](docs/security-model.md); what is downloaded and how each download is verified is in [SECURITY.md](SECURITY.md).
 
+Pass `--host-key-fingerprint SHA256:...` (from your provider's console) on the first run against a new server: without it, that first connection trusts whatever host key it is shown.
+
 ## The scripts
 
 You run `system.sh`. These are what it hands each step to:
@@ -118,7 +152,7 @@ You run `system.sh`. These are what it hands each step to:
 |---|---|---|
 | `system.sh` | The System: status window and quests | Reports what a host runs, asks for what a move needs, and runs the script that owns it |
 | `arise.sh` | Raising a new shadow soldier | Sets a server up as a validator: users, disks, kernel tuning, the client, systemd, firewall, SSH hardening, perch. Also changes client on a Jito or Agave host |
-| `reawaken.sh` | A Re-Awakening | Stages Firedancer (vanilla, FireYuca or the Hexis Concorde), cuts a running validator over to it, upgrades it there, and takes it back |
+| `reawaken.sh` | A Re-Awakening | Stages Firedancer (vanilla, FireBAM, FireYuca or the Hexis Concorde), cuts a running validator over to it, upgrades it there, and takes it back |
 | `ascend.sh` | Levelling up | Upgrades the Hexis Agave client, or moves a Jito or plain Agave validator onto it |
 | `exchange.sh` | Shadow Exchange | Moves the staked identity between two running hosts |
 
@@ -128,7 +162,7 @@ You run `system.sh`. These are what it hands each step to:
 - [docs/arise.md](docs/arise.md): every setup flag, what the setup does step by step, disks, XDP, what to check afterwards, troubleshooting
 - [docs/exchange.md](docs/exchange.md): moving the staked identity
 - [docs/yuca.md](docs/yuca.md): AgaveYuca and FireYuca
-- [docs/firedancer.md](docs/firedancer.md): vanilla Firedancer and the Hexis Concorde, snapshots, cutover and rollback
+- [docs/firedancer.md](docs/firedancer.md): vanilla Firedancer, FireBAM and the Hexis Concorde, snapshots, cutover and rollback
 - [docs/hexis.md](docs/hexis.md): the Hexis arb client; the same upgrade by hand is in [HEXIS-UPGRADE.md](HEXIS-UPGRADE.md)
 - [docs/security-model.md](docs/security-model.md) and [SECURITY.md](SECURITY.md)
 
@@ -153,7 +187,7 @@ test/run.sh        the test suite: no dependencies, touches no server
 docs/              reference pages
 ```
 
-The scripts source `lib/`, so run them from a checkout. Script names follow Solo Leveling; a new script gets a name whose meaning matches what it does, and a goal in `system.sh`.
+The scripts source `lib/`, so they are run from a checkout or an installed release, never as a lone copied file. Script names follow Solo Leveling; a new script gets a name whose meaning matches what it does, and a goal in `system.sh`.
 
 ```bash
 ./test/run.sh              # everything, in about three minutes

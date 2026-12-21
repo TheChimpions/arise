@@ -6,7 +6,7 @@
 # What does this host run, and what can be done from here?
 ./system.sh --host <ip> --ssh-key ~/.ssh/<key>
 
-# Or name the goal straight away: upgrade | jito | agave | hexis | firedancer | vanilla | agaveyuca | fireyuca
+# Or name the goal straight away: upgrade | jito | agave | hexis | firedancer | vanilla | agaveyuca | fireyuca | firebam
 ./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
 ```
 
@@ -94,7 +94,7 @@ and uses the first that gets in and holds sudo. It says which one it found, and 
 command it prints or runs carries `--admin-user <name>`. An `--admin-user` you pass is
 used as given.
 
-**The flags the host was set up with.** Jito and plain Agave are built on the host by `arise.sh`, which rewrites `validator.sh` from its flags every time it runs. It ends each run by writing those flags to `/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back to run the `jito`, `agave` and (on a Jito or plain Agave host) `upgrade` goals with the same settings and only the client changed. Never written: the Hexis credentials, `--metrics-config`, paths to files on your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`, `--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to one run (`--restart`, `--start`, `--dry-run`, `--confirm-format`, the restart window). Add any of those you used after `--`. A release picked from the list and a commission typed at the prompt are recorded as if they had been flags. The validator user owns the file, so `system.sh` takes only lines that are a plain flag and value.
+**The flags the host was set up with.** Jito and plain Agave are built on the host by `arise.sh`, which rewrites `validator.sh` from its flags every time it runs. It ends each run by writing those flags to `/home/sol/.arise-flags` (mode 600), and `system.sh` reads them back to run the `jito`, `agave` and (on a Jito or plain Agave host) `upgrade` goals with the same settings and only the client changed. Never written: the Hexis credentials, `--metrics-config`, paths to files on your machine (`--identity`, `--ssh-key`, `--hexis-binary`, `--fd-binary`, `--hexis-signer`, `--hexis-config`, `--concorde-tables`), `--host` and the users, and what only applied to one run (`--restart`, `--start`, `--dry-run`, `--confirm-format`, the restart window). Add any of those you used after `--`. A release picked from the list and a commission typed at the prompt are recorded as if they had been flags. The validator user owns the file, so `system.sh` takes only lines that are a plain flag and value (a value that starts with `-` is not one), shows the command built from them, and runs it only after a `y` at a terminal. With nobody at a terminal, as from a script or a cron job, the command is printed and not run.
 
 A host set up before this has no such file. There `system.sh` reads the settings back from the `validator.sh` on the host instead: vote account, cluster, Jito commission, the XDP flags and the metrics endpoint, with `--no-auto-disks` and `--no-perch` so the disks and perch are left as they are. That is a reconstruction, so it is treated with more care:
 
@@ -123,7 +123,8 @@ A goal names the client the host should end up running, and `system.sh` works ou
 - **back** is `reawaken.sh rollback`, when the goal is the Agave-family client kept behind Firedancer. For a different one the new client is installed behind Firedancer while it keeps running, and `rollback` then starts it, so the validator is stopped once: `arise.sh` does that for `jito` and `agave`, and for `hexis` it is `ascend.sh migrate` without `--restart` followed by `reawaken.sh rollback`.
 - **`arise.sh`** moves use the flags it recorded on the host, or ones read back from `validator.sh` (see above). `system.sh` shows the command, asks for your identity file, and asks once more before running it, because `arise.sh` itself restarts an Agave-family validator at the next window without asking.
 - **`agaveyuca`** and **`fireyuca`** are two more goals, for the Yuca leader client: `agaveyuca` is an `arise.sh` move like `jito`, `fireyuca` a Firedancer move like `vanilla` but from a public release. Their table, and the builders they need, are in [docs/yuca.md](yuca.md).
-- **`upgrade`** is the newest Yuca release on an AgaveYuca or FireYuca host, the newest Hexis release on a Hexis Agave or Concorde host, a binary you built on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
+- **`firebam`** is one more, for Jito's Firedancer with BAM: a Firedancer move like `vanilla`, built on the host from `jito-foundation/firebam` at the newest release or the tag `--tag` names. `-- --fd-binary <path>` takes a build of yours instead. See [docs/firedancer.md](firedancer.md#firebam).
+- **`upgrade`** is the newest Yuca release on an AgaveYuca or FireYuca host, the newest Hexis release on a Hexis Agave or Concorde host, the newest FireBAM release built on a FireBAM host, a binary you built (or a tag named with `--tag`, built on the host) on a vanilla Firedancer host, and a release you pick from `arise.sh`'s list on a Jito or plain Agave host.
 
 ```bash
 ./system.sh upgrade    --host <ip> --ssh-key ~/.ssh/<key>

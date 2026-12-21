@@ -56,6 +56,19 @@ jobs:
             ./"$script" -h | grep -q "Usage:"
           done
 
+      - name: --version matches VERSION
+        run: |
+          [ "$(./system.sh --version)" = "arise $(cat VERSION)" ]
+
+      - name: The release tarball runs outside a checkout
+        run: |
+          git archive --format=tar.gz --prefix=arise-test/ -o /tmp/arise-test.tar.gz HEAD
+          mkdir /tmp/unpacked && tar xzf /tmp/arise-test.tar.gz -C /tmp/unpacked
+          cd / && /tmp/unpacked/arise-test/system.sh -h | grep -q "Usage:"
+          for f in arise.sh ascend.sh exchange.sh reawaken.sh lib/remote.sh LICENSE SECURITY.md; do
+            test -f "/tmp/unpacked/arise-test/$f"
+          done
+
       - name: Missing --host fails with clear error
         run: |
           output=$(./arise.sh 2>&1 || true)

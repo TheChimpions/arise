@@ -391,8 +391,8 @@ group "clients and security model"
 
   # The lines that decide whether sshd_config needs the Include at its top, run on scratch files
   sshd_dir="$(mktemp -d)"
-  first_directive="$(printf '%s\n' "$out" | grep -m1 '^FIRST_DIRECTIVE=')"
-  include_test="$(printf '%s\n' "$out" | grep -m1 "^if ! grep -Eqi .*Include.*FIRST_DIRECTIVE")"
+  first_directive="$(grep -m1 '^FIRST_DIRECTIVE=' <<<"$out")"
+  include_test="$(grep -m1 "^if ! grep -Eqi .*Include.*FIRST_DIRECTIVE" <<<"$out")"
   # shellcheck disable=SC2034  # MAIN is read by the eval'd lines
   needs_include() { ( MAIN="$1"; eval "$first_directive"; eval "${include_test} echo needed; else echo fine; fi" ); }
   printf '%s\n' '# comment' 'PermitRootLogin yes' 'PasswordAuthentication yes' '' 'Include /etc/ssh/sshd_config.d/*.conf' > "$sshd_dir/provider"
@@ -457,12 +457,13 @@ group "clients and security model"
   it "--bam is refused for plain Agave, which has no --bam-url"
   bam_bad="$(arise "${cl_base[@]}" --no-xdp --client agave --client-version v4.4.1 --bam)"; rc=$?
   assert_eq "$rc" "1"
-  assert_contains "$bam_bad" "--bam needs --client jito: agave has no --bam-url"
+  assert_contains "$bam_bad" "--bam needs --client jito or firedancer: agave has no BAM"
 
-  it "--bam is refused for Firedancer, which has no BAM"
+  it "--bam with --client firedancer is FireBAM, which takes a binary you built and no Hexis release"
   bam_bad="$(arise "${cl_base[@]}" --client firedancer --fd-tag v1.2.3 --bam)"; rc=$?
   assert_eq "$rc" "1"
-  assert_contains "$bam_bad" "Firedancer has no BAM"
+  assert_contains "$bam_bad" "FireBAM has no prebuilt releases"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam)" "--fd-build <tag> builds jito-foundation/firebam on the server, or build it yourself and pass --fd-binary <path>"
 
   tn_out="$(STUB_RESPONSES=$F/host-fresh.responses arise --host 1.2.3.4 --vote-account "$PK" --network testnet \
         --jito-region dallas --no-auto-disks --no-xdp --dry-run --ssh-key "$WORK/key" --identity "$WORK/id.json")"
@@ -688,6 +689,32 @@ group "clients and security model"
   assert_contains "$out_up" "reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --admin-user monarch --fd-binary $WORK/binary --vanilla"
   assert_not_contains "$out_up" "--generate-signer"
 
+  it "--client firedancer --bam hands the FireBAM binary and the region's BAM node to reawaken stage"
+  out_up="$(arise "${cl_base[@]}" --client firedancer --bam --fd-binary "$WORK/binary" --jito-region frankfurt)"
+  assert_contains "$out_up" "reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --admin-user monarch --fd-binary $WORK/binary --bam --bam-url http://fra.mainnet.bam.jito.wtf"
+  assert_not_contains "$out_up" "--generate-signer"
+  assert_contains "$out_up" "./system.sh firebam --host 1.2.3.4"
+  it "--fd-build has the server build FireBAM at that tag, with no binary from you"
+  out_up="$(arise "${cl_base[@]}" --client firedancer --bam --fd-build v26.12.0 --jito-region frankfurt)"
+  assert_contains "$out_up" "reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --admin-user monarch --fd-build v26.12.0 --bam --bam-url http://fra.mainnet.bam.jito.wtf"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla --fd-build v26.11.4)" "--fd-build v26.11.4 --vanilla"
+  it "--fd-build takes a source tag, one way to get the binary, and only a Firedancer built from source"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam --fd-build 'v26.11.4+concorde.1')" "--fd-build takes a tag of the source repository"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam --fd-build 'main; id')" "--fd-build takes a tag of the source repository"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam --fd-build v26.12.0 --fd-binary "$WORK/binary")" "Pass either --fd-build or --fd-binary, not both"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-build v26.12.0)" "--fd-build builds FireBAM (--bam) or vanilla Firedancer (--fd-vanilla) from source"
+  assert_contains "$(arise "${cl_base[@]}" --client jito --fd-build v26.12.0)" "only go with --client firedancer"
+
+  it "FireBAM is not held to mainnet, and takes no Yuca client, vanilla flag or arb signer"
+  out_up="$(arise --host 1.2.3.4 --vote-account "$PK" --network testnet --dry-run --no-auto-disks \
+    --ssh-key "$WORK/key" --identity "$WORK/id.json" --client firedancer --bam --fd-binary "$WORK/binary")"
+  assert_not_contains "$out_up" "requires --network mainnet"
+  assert_contains "$out_up" "--bam --bam-url http://"
+  assert_contains "$out_up" "testnet.bam.jito.wtf"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam --fd-binary "$WORK/binary" --fd-vanilla)" "--bam does not go with --fd-vanilla"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam --fd-binary "$WORK/binary" --yuca --yuca-builders a.test:1)" "do not run together"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --bam --fd-binary "$WORK/binary" --hexis-signer "$WORK/signer.json")" "belong to the Hexis Concorde, not to FireBAM"
+
   it "--fd-vanilla is not held to mainnet"
   out_up="$(arise --host 1.2.3.4 --vote-account "$PK" --network testnet --dry-run --no-auto-disks \
     --ssh-key "$WORK/key" --identity "$WORK/id.json" --client firedancer --fd-vanilla --fd-binary "$WORK/binary")"
@@ -695,7 +722,7 @@ group "clients and security model"
   assert_contains "$out_up" "--fd-binary $WORK/binary --vanilla"
 
   it "--fd-vanilla needs the binary, and takes no Hexis release or signer"
-  assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla)" "--fd-vanilla needs --fd-binary"
+  assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla)" "--fd-vanilla needs --fd-build <tag>, which builds it on the server, or --fd-binary <path>"
   assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla --fd-tag v1.2.3)" "Vanilla Firedancer has no prebuilt releases"
   assert_contains "$(arise "${cl_base[@]}" --client firedancer --fd-vanilla --fd-binary "$WORK/binary" --hexis-signer "$WORK/signer.json")" "belong to the Hexis Concorde"
   assert_contains "$(arise "${cl_base[@]}" --fd-vanilla)" "only go with --client firedancer"
@@ -815,6 +842,17 @@ group "clients and security model"
   STUB_LOG="$WORK/unasked.ssh" SUDO_PASS='s3cret-pass' sudo_run unasked "echo 'echo hi' | root_script; echo status=\$?"
   assert_contains "$(cat "$WORK/unasked.out")" "status=1"
   assert_file_missing "$WORK/unasked.ssh"
+
+  it "a connection that ends under a root script is told apart from the script failing"
+  sudo_run dropped "admin_root_exec() { cat >/dev/null; return 255; }; echo 'echo hi' | root_script; echo status=\$?"
+  assert_contains "$(cat "$WORK/dropped.out")" "The connection to monarch@1.2.3.4 ended before the steps running there reported back"
+  assert_contains "$(cat "$WORK/dropped.out")" "./system.sh --host 1.2.3.4"
+  assert_contains "$(cat "$WORK/dropped.out")" "status=255"
+
+  it "and a script that fails keeps its own status, with nothing said about the connection"
+  sudo_run failed "admin_root_exec() { cat >/dev/null; return 3; }; echo 'echo hi' | root_script; echo status=\$?"
+  assert_contains "$(cat "$WORK/failed.out")" "status=3"
+  assert_not_contains "$(cat "$WORK/failed.out")" "connection"
 fi
 
 # === Hexis credentials ======================================================
@@ -1956,6 +1994,25 @@ exec agave-validator \
   assert_file_missing "$pf_script"
   rm -rf "$pf_dir"
 
+  # The wait for a window, run for real with a short command in place of "firedancer wait"
+  fd_wait() {
+    ( set -e; eval "$(fd_render_wait "$1")"; echo "went on" ) 2>&1
+    echo "--- rc=$?"
+  }
+  fdw_out="$(FD_WAIT_SAY_SECONDS=1 fd_wait "sleep 2")"
+  it "a wait for a window says it is still waiting, so a silent terminal is not taken for a hang"
+  assert_contains "$fdw_out" "still waiting for a window, 0 min so far. Nothing has been stopped"
+
+  it "and what follows the wait runs once it has a window"
+  assert_order "$fdw_out" "Found a window after 0 min" "went on"
+  assert_contains "$fdw_out" "--- rc=0"
+
+  fdw_out="$(fd_wait "exit 3")"
+  it "a wait that finds no window stops there with its own exit status"
+  assert_not_contains "$fdw_out" "went on"
+  assert_not_contains "$fdw_out" "Found a window"
+  assert_contains "$fdw_out" "--- rc=3"
+
   # The restart, run with systemctl replaced: START_FAILS is how many starts fail first
   fd_restart() {
     (
@@ -2526,6 +2583,9 @@ group "reawaken.sh"
   it "upgrade never touches the Agave unit"
   assert_not_contains "$out" "systemctl stop sol"
 
+  it "every connection sends keepalives, so one dropped for being idle during the wait ends instead of hanging"
+  assert_contains "$(SSH_HOST=1.2.3.4 SSH_KEY=$WORK/key SOL_USER=sol ADMIN_USER=monarch; remote_init; echo "${SSH_OPTS[*]}")" "-o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+
   it "upgrade --now skips the wait"
   assert_not_contains "$(STUB_RESPONSES=$WORK/fd-up.responses reawaken "${up[@]}" --fd-tag v2+concorde.1 --now)" "wait --min-idle-seconds"
 
@@ -2642,6 +2702,138 @@ group "reawaken.sh"
   fd_host "$WORK/fd-cc-live.responses" 'agave_active=inactive\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.10.8+concorde.4\nfd_config=yes\nfd_arb=yes\nfd_signer=yes' "${KV}${JITO}"
   out="$(STUB_RESPONSES=$WORK/fd-cc-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --fd-binary "$WORK/binary" --concorde-tables "$T" --dry-run)"
   assert_not_contains "$out" "vanilla Firedancer"
+
+  # --- FireBAM: Jito's Firedancer with BAM, the operator's own build ---
+  bam_args=(stage --host 1.2.3.4 --ssh-key "$WORK/key" --bam --fd-binary "$WORK/binary")
+  out="$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bam_args[@]}" --dry-run)"
+  it "--bam stages FireBAM from a binary, with nothing fetched from Hexis"
+  assert_contains "$out" "Plan for sol@1.2.3.4 (Jito -> FireBAM)"
+  assert_contains "$out" "Build: FireBAM, from $WORK/binary"
+  assert_not_contains "$out" "Fetching the Concorde config tables"
+  it "its config is vanilla's with the BAM table beside the Block Engine's"
+  assert_contains "$out" "# Generated by reawaken.sh — FireBAM (Firedancer with Jito BAM)."
+  assert_contains "$(grep -A2 -F '[tiles.bam]' <<<"$out")" "enabled = true"
+  assert_contains "$(grep -A2 -F '[tiles.bam]' <<<"$out")" 'url = "http://mainnet.bam.jito.wtf:50055"'
+  assert_contains "$(grep -A2 -F '[tiles.bundle]' <<<"$out")" 'url = "https://ny.mainnet.block-engine.jito.wtf"'
+  assert_not_contains "$out" "[arb]"
+  assert_contains "$out" 'prometheus_listen_address = "127.0.0.1"'
+  it "the plan names the node, where it came from and that only outbound TCP is used"
+  assert_contains "$out" "BAM node:       http://mainnet.bam.jito.wtf:50055  (Jito's address for the cluster, which routes to the nearest node)"
+  assert_contains "$out" "outbound TCP 50055-50056 only; nothing listens"
+  assert_contains "$out" "Arb:            none — FireBAM has no Hexis arb"
+  assert_contains "$out" "Description=FireBAM"
+  it "--bam-url names another node, and gets FireBAM's port when it has none"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bam_args[@]}" --bam-url http://fra.mainnet.bam.jito.wtf --dry-run)" 'url = "http://fra.mainnet.bam.jito.wtf:50055"'
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bam_args[@]}" --bam-url http://bam.example:6000 --dry-run)" 'url = "http://bam.example:6000"'
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bam_args[@]}" --bam-url 'http://x/$(id)' --dry-run || true)" "--bam-url must be http(s)://<host>[:port]"
+  it "a Jito BAM host's node is carried over from validator.sh"
+  fd_host "$WORK/fd-jitobam.responses" '' "${KV}${JITO}    --bam-url http://ams.mainnet.bam.jito.wtf ${L}"
+  out="$(STUB_RESPONSES=$WORK/fd-jitobam.responses reawaken "${bam_args[@]}" --dry-run)"
+  assert_contains "$out" 'url = "http://ams.mainnet.bam.jito.wtf:50055"'
+  assert_contains "$out" "the node in /home/sol/validator.sh, on FireBAM's port"
+  it "on testnet the node is Jito's testnet address"
+  fd_host "$WORK/fd-bam-testnet.responses" '' "${KV}${JITO}    --tip-payment-program-pubkey GJHtFqM9agxPmkeKjHny6qiRKrXZALvvFGiKf11QE7hy ${L}    --tip-distribution-program-pubkey DzvGET57TAgEDxvm3ERUM4GNcsAJdqjDLCne9sdfY4wf ${L}"
+  sed -i.bak 's/5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d/4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY/' "$WORK/fd-bam-testnet.responses"
+  out="$(STUB_RESPONSES=$WORK/fd-bam-testnet.responses reawaken "${bam_args[@]}" --dry-run)"
+  assert_contains "$out" 'url = "http://testnet.bam.jito.wtf:50055"'
+  assert_contains "$out" 'tip_payment_program_addr = "GJHtFqM9agxPmkeKjHny6qiRKrXZALvvFGiKf11QE7hy"'
+  it "FireBAM takes no Hexis release, no Yuca client, and is not set up without the Block Engine"
+  assert_contains "$(reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --bam --fd-tag 'v26.11.1+concorde.2' || true)" "FireBAM has no prebuilt releases"
+  assert_contains "$(reawaken "${bam_args[@]}" --yuca || true)" "Pass one of --bam, --yuca and --concorde"
+  assert_contains "$(reawaken "${bam_args[@]}" --concorde || true)" "Pass one of --bam, --yuca and --concorde"
+  assert_contains "$(reawaken "${bam_args[@]}" --no-block-engine || true)" "--bam does not go with --no-block-engine"
+  assert_contains "$(reawaken "${bam_args[@]}" --hexis-signer "$WORK/signer.json" || true)" "belong to the Hexis Concorde"
+  it "a host whose config has the BAM table is recognised as FireBAM without the flag, and keeps its node"
+  fd_host "$WORK/fd-bam-live.responses" 'agave_active=inactive\nagave_enabled=disabled\nfd_active=active\nfd_enabled=enabled\nfd_unit=yes\nfd_release=v26.11.3\nfd_config=yes\nfd_arb=no\nfd_bam=yes' "${KV}${JITO}"
+  { printf '%s\n' '*cat /home/sol/firedancer/config.toml*|[tiles.bundle]\n    enabled = true\n    url = "https://ny.mainnet.block-engine.jito.wtf"\n    commission_bps = 1000\n[tiles.bam]\n    enabled = true\n    url = "http://lon.mainnet.bam.jito.wtf:50055"'
+    cat "$WORK/fd-bam-live.responses"; } > "$WORK/fd-bam-live.tmp" && mv "$WORK/fd-bam-live.tmp" "$WORK/fd-bam-live.responses"
+  out="$(STUB_RESPONSES=$WORK/fd-bam-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --fd-binary "$WORK/binary" --dry-run)"
+  assert_contains "$out" "has a [tiles.bam] table: this host has FireBAM"
+  assert_not_contains "$out" "this host has vanilla Firedancer"
+  assert_not_contains "$out" "this moves the host"
+  assert_contains "$out" "BAM node:       http://lon.mainnet.bam.jito.wtf:50055  (carried over from /home/sol/firedancer/config.toml)"
+  it "--vanilla there is the move to vanilla Firedancer, without the BAM table"
+  out="$(STUB_RESPONSES=$WORK/fd-bam-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --vanilla --fd-binary "$WORK/binary" --dry-run)"
+  assert_contains "$out" "is FireBAM (Firedancer with Jito BAM)'s: this moves the host to vanilla Firedancer"
+  assert_not_contains "$out" "[tiles.bam]"
+  it "--bam on a vanilla host is the move to FireBAM, and needs the binary"
+  out="$(STUB_RESPONSES=$WORK/fd-up-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --bam --fd-binary "$WORK/binary" --dry-run)"
+  assert_contains "$out" "this moves the host to FireBAM"
+  assert_contains "$(grep -A2 -F '[tiles.bam]' <<<"$out")" 'url = "http://mainnet.bam.jito.wtf:50055"'
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-up-live.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --bam --dry-run || true)" "--fd-build <tag> builds jito-foundation/firebam on this host; or build it yourself and pass --fd-binary <path>"
+
+  # --- built on the host: --fd-build ---
+  bb=(stage --host 1.2.3.4 --ssh-key "$WORK/key" --bam --fd-build v26.12.0)
+  out="$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bb[@]}" --dry-run)"
+  it "--fd-build names the tag in the plan and shows the build it would run on the host"
+  assert_contains "$out" "Build: FireBAM v26.12.0, to be built on this host from github.com/jito-foundation/firebam"
+  assert_contains "$out" "[DRY RUN] would build jito-foundation/firebam v26.12.0 on sol@1.2.3.4 as sol, in /home/sol/firedancer/src/firebam:"
+  it "the build clones Jito's repository, checks out the tag as a tag, and builds at low priority on half the cores"
+  assert_contains "$out" 'git clone --recurse-submodules "https://github.com/jito-foundation/firebam.git" "/home/sol/firedancer/src/firebam"'
+  assert_contains "$out" 'git rev-parse --verify --quiet "refs/tags/v26.12.0^{commit}"'
+  assert_contains "$out" 'git submodule update --init --recursive --force'
+  assert_contains "$out" 'jobs=$(( $(nproc) / 2 ))'
+  assert_contains "$out" 'nice -n 10 make -j "$jobs" CC=gcc firedancer'
+  it "the binary is taken from where the makefile publishes it, and a build that leaves none is an error"
+  assert_contains "$out" 'bin=build/firedancer'
+  assert_contains "$out" 'install -m 755 "$bin" "/home/sol/firedancer/firedancer.incoming"'
+  assert_contains "$out" "the build finished but left no firedancer binary"
+  it "it runs with no sudo and refuses a source directory that is some other repository"
+  assert_not_contains "$(sed -n '/would build/,/^built:/p' <<<"$out")" "sudo"
+  assert_contains "$out" "is not a clone of https://github.com/jito-foundation/firebam.git"
+  it "what was built is written down beside the binary: repository, tag and commit"
+  assert_contains "$out" "repository=https://github.com/%s"
+  assert_contains "$out" '/home/sol/firedancer/firedancer.incoming.source'
+  it "--fd-build-jobs sets the cores it may use"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bb[@]}" --fd-build-jobs 6 --dry-run)" 'jobs="6"'
+  assert_contains "$(reawaken "${bb[@]}" --fd-build-jobs lots || true)" "--fd-build-jobs must be a number of cores"
+  it "on a host whose GCC Firedancer refuses, the build uses clang and takes the binary from clang's directory"
+  { printf '%s\n' '*gcc -dumpfullversion*|15.2.0'; cat "$WORK/fd-jito.responses"; } > "$WORK/bb-gcc15.responses"
+  out="$(STUB_RESPONSES=$WORK/bb-gcc15.responses reawaken "${bb[@]}" --dry-run)"
+  assert_contains "$out" "This host's GCC is 15.2.0, which Firedancer refuses to build with"
+  assert_contains "$out" 'nice -n 10 make -j "$jobs" CC=clang firedancer'
+  assert_contains "$out" "find build/native/clang -path '*/bin/firedancer'"
+  assert_contains "$(STUB_RESPONSES=$WORK/bb-gcc15.responses reawaken "${bb[@]}" --fd-build-cc gcc --dry-run)" "CC=gcc firedancer"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken "${bb[@]}" --fd-build-cc clang --dry-run)" "CC=clang firedancer"
+  assert_contains "$(reawaken "${bb[@]}" --fd-build-cc 'tcc;id' || true)" "--fd-build-cc is gcc or clang"
+  it "--vanilla builds firedancer-io/firedancer the same way"
+  out="$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --vanilla --fd-build v26.11.4 --dry-run)"
+  assert_contains "$out" 'git clone --recurse-submodules "https://github.com/firedancer-io/firedancer.git" "/home/sol/firedancer/src/firedancer"'
+  it "--fd-build takes a source tag only, and one way to get the binary"
+  assert_contains "$(reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --bam --fd-build 'v26.11.4+concorde.1' || true)" "--fd-build takes a tag of the source repository"
+  assert_contains "$(reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --bam --fd-build 'v1.2.3;id' || true)" "--fd-build takes a tag of the source repository"
+  assert_contains "$(reawaken "${bb[@]}" --fd-binary "$WORK/binary" || true)" "Pass one of --fd-build, --fd-binary, --fd-tag and --previous"
+  assert_contains "$(reawaken "${bb[@]}" --yuca || true)" "Pass one of --bam, --yuca and --concorde"
+  assert_contains "$(STUB_RESPONSES=$WORK/fd-jito.responses reawaken stage --host 1.2.3.4 --ssh-key "$WORK/key" --fd-build v26.12.0 --concorde-tables "$T" --hexis-signer "$WORK/signer.json" --dry-run || true)" "say which with --bam or --vanilla"
+  it "on a FireBAM host upgrade --fd-build needs no flag to know what to build"
+  out="$(STUB_RESPONSES=$WORK/fd-bam-live.responses reawaken upgrade --host 1.2.3.4 --ssh-key "$WORK/key" --fd-build v26.12.0 --dry-run)"
+  assert_contains "$out" "Plan for sol@1.2.3.4 (Firedancer v26.11.3 -> v26.12.0, built on the host;"
+  assert_contains "$out" "would build jito-foundation/firebam v26.12.0"
+
+  it "a real build asks first when a validator is running, and a no changes nothing"
+  out="$(STUB_RESPONSES=$WORK/fd-jito.responses STUB_SCRIPT_LOG="$WORK/bb-no.scripts" SUDO_PASS=pw reawaken "${bb[@]}" <<<"no"; echo "rc=$?")"
+  assert_contains "$out" "Jito (sol.service) is running on sol@1.2.3.4"
+  assert_contains "$out" "Nothing changed"
+  assert_not_contains "$(cat "$WORK/bb-no.scripts" 2>/dev/null)" "make -j"
+  it "with a yes it installs the compiler package as root only when it is missing, builds as sol, and stages the result under the tag"
+  { printf '%s\n' '*firedancer.incoming version*|26.12.0 (abc123)'; cat "$WORK/fd-jito.responses"; } > "$WORK/bb.responses"
+  out="$(STUB_RESPONSES=$WORK/bb.responses STUB_LOG="$WORK/bb.ssh" STUB_SCRIPT_LOG="$WORK/bb.scripts" SUDO_PASS=pw reawaken "${bb[@]}" --yes; echo "rc=$?")"
+  scripts="$(cat "$WORK/bb.scripts")"
+  assert_contains "$out" "Installing the packages the build needs (build-essential, git)"
+  assert_contains "$scripts" "apt-get install -y build-essential git"
+  build_as="$(awk '/^### / { who = $0 } /nice -n 10 make/ { print who; exit }' "$WORK/bb.scripts")"
+  assert_contains "$build_as" "sol@1.2.3.4 bash -s"
+  assert_not_contains "$build_as" "sudo"
+  assert_not_contains "$build_as" "monarch@"
+  assert_contains "$out" "Staging v26.12.0+firebam (26.12.0 (abc123))"
+  assert_contains "$scripts" 'mv firedancer.incoming "releases/v26.12.0+firebam/firedancer"'
+  assert_contains "$scripts" 'mv firedancer.incoming.source "releases/v26.12.0+firebam/SOURCE"'
+  assert_not_contains "$(cat "$WORK/bb.ssh")" "cat > '/home/sol/firedancer/firedancer.incoming.arise-tmp'"
+  it "when the packages are there, root is not used for the build at all"
+  { printf '%s\n' '*dpkg -s build-essential git*|yes'; cat "$WORK/bb.responses"; } > "$WORK/bb-pk.responses"
+  out="$(STUB_RESPONSES=$WORK/bb-pk.responses STUB_SCRIPT_LOG="$WORK/bb-pk.scripts" SUDO_PASS=pw reawaken "${bb[@]}" --yes; echo "rc=$?")"
+  assert_not_contains "$(cat "$WORK/bb-pk.scripts")" "apt-get install"
+  assert_contains "$(cat "$WORK/bb-pk.scripts")" 'nice -n 10 make -j "$jobs" CC=gcc firedancer'
 
   it "a real vanilla stage installs no signer and opens only Firedancer's own ports"
   { printf '%s\n' '*firedancer.incoming version*|v26.11.1 (0123abc)'
@@ -3065,6 +3257,33 @@ group "system.sh"
   assert_contains "$(STUB_RESPONSES=$WORK/st-fy.responses system fireyuca "${st[@]}")" "already runs FireYuca"
   it "on the newest release, upgrade has nothing to do either"
   assert_contains "$(STUB_YUCA_LATEST='v26.11.3+fireyuca.1' STUB_RESPONSES=$WORK/st-fy.responses system upgrade "${st[@]}")" "already on v26.11.3+fireyuca.1"
+  it "and FireBAM, from a build of yours"
+  assert_contains "$out" "firebam     Switch from FireYuca to FireBAM, from a build of yours. Restarts Firedancer"
+  assert_contains "$out" "runs: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-binary <path>"
+
+  st_host "$WORK/st-fb.responses" 'agave_active=inactive\nfd_active=active\nfd_enabled=enabled\nfd_release=v26.11.3\nfd_config=yes\nfd_arb=no\nfd_yuca=no\nfd_bam=yes\njag_snap=down\nperch_local=no' "$S_JITO"
+  fb_out="$(STUB_RESPONSES=$WORK/st-fb.responses system "${st[@]}" --print)"
+  it "a FireBAM host is reported as that, not as vanilla Firedancer"
+  assert_contains "$fb_out" "Runs:            FireBAM (Firedancer with Jito BAM)"
+  it "its upgrade takes a newer build of yours, and a tag names nothing to download"
+  assert_contains "$fb_out" "upgrade     Upgrade FireBAM, v26.11.3 -> a newer build of yours. Restarts it"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fb.responses system upgrade "${st[@]}" --print -- --fd-binary "$WORK/binary")" "Would run: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --fd-binary $WORK/binary"
+  it "with the release list read, its upgrade builds the newest tag on the host, or the one --tag names"
+  fb_new="$(STUB_FIREBAM_LATEST=v26.12.0 STUB_RESPONSES=$WORK/st-fb.responses system "${st[@]}" --print)"
+  assert_contains "$fb_new" "upgrade     Upgrade FireBAM, v26.11.3 -> v26.12.0, built on the host from Jito's source. Restarts it"
+  assert_contains "$fb_new" "runs: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --fd-build 'v26.12.0'"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fb.responses system upgrade "${st[@]}" --tag v26.11.4 --print)" "Would run: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --fd-build 'v26.11.4'"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fb.responses system upgrade "${st[@]}" --tag 'v26.11.4+concorde.1' || true)" "is not a tag of the source to build"
+  assert_contains "$(STUB_FIREBAM_LATEST=v26.12.0 STUB_RESPONSES=$WORK/st-fb.responses system upgrade "${st[@]}" --print -- --fd-binary "$WORK/binary")" "Would run: ./reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --fd-binary $WORK/binary"
+  st_host "$WORK/st-fb-new.responses" 'agave_active=inactive\nfd_active=active\nfd_enabled=enabled\nfd_release=v26.12.0+firebam\nfd_config=yes\nfd_arb=no\nfd_yuca=no\nfd_bam=yes\njag_snap=down\nperch_local=no' "$S_JITO"
+  assert_contains "$(STUB_FIREBAM_LATEST=v26.12.0 STUB_RESPONSES=$WORK/st-fb-new.responses system upgrade "${st[@]}" || true)" "already on v26.12.0"
+  it "the firebam goal there has nothing to do, and vanilla is one restart away"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fb.responses system firebam "${st[@]}" || true)" "already runs FireBAM"
+  assert_contains "$fb_out" "vanilla     Switch from FireBAM to vanilla Firedancer, from a build of yours. Restarts Firedancer"
+  st_host "$WORK/st-fb-staged.responses" 'agave_active=active\nfd_active=inactive\nfd_enabled=disabled\nfd_release=v26.11.3\nfd_config=yes\nfd_arb=no\nfd_yuca=no\nfd_bam=yes' "$S_JITO"
+  it "a host with FireBAM staged is cut over by the same goal"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-fb-staged.responses system firebam "${st[@]}" --print)" "Would run: ./reawaken.sh cutover --host 1.2.3.4 --ssh-key $WORK/key"
+
   it "a FireYuca host is offered the Concorde and vanilla Firedancer in one restart"
   assert_contains "$out" "firedancer  Switch from FireYuca to the Hexis Concorde, v26.2.0+concorde.1. Restarts Firedancer"
   assert_contains "$out" "vanilla     Switch from FireYuca to vanilla Firedancer, from a build of yours. Restarts Firedancer"
@@ -3178,6 +3397,21 @@ group "system.sh"
   out="$(pw_sys "y\n" jito "${nk[@]}" --print "${new_args[@]}")"
   assert_contains "$out" "Would run: ./arise.sh"
   assert_not_contains "$out" "Add this key"
+
+  it "a new server is set up as FireBAM by arise.sh, which is asked for the binary you built"
+  : > "$WORK/firebam-bin"
+  out="$(STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account VoTe111 --fd-binary "$WORK/firebam-bin")"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client firedancer --bam --identity $WORK/id.json --vote-account VoTe111 --fd-binary $WORK/firebam-bin"
+  it "with no binary given it has the server build the newest release, or the tag named"
+  out="$(new_sys "6\n$WORK/id.json\n$NEW_PK\ntestnet\n\nn\n" "${st[@]}")"
+  assert_contains "$out" "./system.sh firebam --host 1.2.3.4 --ssh-key $WORK/key -- --identity $WORK/id.json --vote-account $NEW_PK --network testnet --root-user root"
+  assert_not_contains "$out" "Path to the FireBAM binary"
+  out="$(STUB_FIREBAM_LATEST=v26.12.0 STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account VoTe111)"
+  assert_contains "$out" "Would run: ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key --client firedancer --bam --fd-build v26.12.0 --identity $WORK/id.json --vote-account VoTe111"
+  out="$(STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --tag v26.11.4 --print -- --identity "$WORK/id.json" --vote-account VoTe111)"
+  assert_contains "$out" "--client firedancer --bam --fd-build v26.11.4 --identity"
+  assert_contains "$(STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account VoTe111 || true)" "Could not find a release of jito-foundation/firebam to build for this cluster"
+  assert_contains "$(STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --tag 'v1+concorde.1' --print -- --identity "$WORK/id.json" --vote-account VoTe111 || true)" "is not a tag of the FireBAM source to build"
 
   it "a yes runs arise.sh with them"
   out="$(new_sys "$WORK/id.json\n$NEW_PK\ntestnet\nubuntu\ny\n" agave "${st[@]}" -- --dry-run || true)"
@@ -3471,6 +3705,33 @@ $WORK/signer.json")"
   it "a Jito host is offered the move to the Hexis Agave client"
   assert_contains "$out" "runs: ./ascend.sh migrate --host 1.2.3.4 --ssh-key $WORK/key --hexis-tag 'v5.0.0+concorde.1' --restart"
 
+  it "and the move to FireBAM, from a binary still to be named"
+  assert_contains "$out" "firebam     Move to FireBAM, step 1 of 2: put your build on the host. Nothing is stopped or started"
+  assert_contains "$out" "runs: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-binary <path>"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system firebam "${st[@]}" --print -- --fd-binary "$WORK/binary")" \
+    "Would run: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-binary $WORK/binary"
+  it "with the release list read, FireBAM is built on the host instead, at the newest release or the tag named"
+  fb_j="$(STUB_FIREBAM_LATEST=v26.12.0 STUB_RESPONSES=$WORK/st-jito.responses system "${st[@]}" --print)"
+  assert_contains "$fb_j" "firebam     Move to FireBAM, step 1 of 2: build v26.12.0 on the host from Jito's source and stage it. No validator is stopped or started"
+  assert_contains "$fb_j" "runs: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-build 'v26.12.0'"
+  it "on mainnet the release built is the newest one Jito's notes call mainnet ready, not simply the newest"
+  FB_RELS='v26.13.0|true|This is a mainnet ready release.
+v26.12.0|false|Sync with upstream.\\n\\nThis is a Testnet release. It is not suggested for Mainnet use.
+v26.11.4|false|Sync with upstream.\\n\\nThis is a mainnet ready release.
+v26.11.3|false|This is a mainnet ready release.'
+  assert_contains "$(STUB_FIREBAM_RELEASES="$FB_RELS" STUB_RESPONSES=$WORK/st-jito.responses system firebam "${st[@]}" --print)" "Would run: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-build 'v26.11.4'"
+  it "on a new testnet server it is the newest release that is not a prerelease"
+  assert_contains "$(STUB_FIREBAM_RELEASES="$FB_RELS" STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account VoTe111 --network testnet)" "--client firedancer --bam --fd-build v26.12.0 "
+  assert_contains "$(STUB_FIREBAM_RELEASES="$FB_RELS" STUB_SSH_FAIL='Permission denied (publickey).' system firebam "${st[@]}" --print -- --identity "$WORK/id.json" --vote-account VoTe111)" "--client firedancer --bam --fd-build v26.11.4 "
+  it "with no mainnet-ready release in the list, a mainnet host is not given a testnet one"
+  fb_none="$(STUB_FIREBAM_RELEASES='v26.12.0|false|This is a Testnet release. It is not suggested for Mainnet use.' STUB_RESPONSES=$WORK/st-jito.responses system firebam "${st[@]}" --print)"
+  assert_not_contains "$fb_none" "--fd-build"
+  assert_contains "$fb_none" "--bam --fd-binary <path>"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system firebam "${st[@]}" --tag v26.11.4 --print)" "Would run: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-build 'v26.11.4'"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system firebam "${st[@]}" --tag 'v26.11.4+fireyuca.1' --print || true)" "is not a tag of the source to build"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system vanilla "${st[@]}" --tag v26.11.4 --print)" "Would run: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --vanilla --fd-build 'v26.11.4'"
+  assert_contains "$(STUB_RESPONSES=$WORK/st-jito.responses system firebam "${st[@]}" </dev/null || true)" "'firebam' needs the FireBAM binary you built: pass it after '--':  -- --fd-binary <path>"
+
   it "and the move to vanilla Firedancer, from a binary still to be named"
   assert_contains "$out" "runs: ./reawaken.sh stage --host 1.2.3.4 --ssh-key $WORK/key --vanilla --fd-binary <path>"
 
@@ -3718,15 +3979,23 @@ n")"
   it "with nobody to ask, the identity has to come after '--'"
   assert_contains "$out" "'agave' needs your staked_identity.json: pass it after '--':  -- --identity <path>"
   assert_not_contains "$out" "FAKE"
-  assert_contains "$(fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json")" "$ARISE_AGAVE"
+  out="$(fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json"; echo "rc=$?")"
+  it "with nobody there to read them, flags read back from the host are shown and not run"
+  assert_contains "$out" "Flags read back from the host are only run with you there to check them"
+  assert_contains "$out" "  ./arise.sh --host 1.2.3.4 --ssh-key $WORK/key"
+  assert_not_contains "$out" "FAKE"
+  assert_contains "$out" "rc=1"
+  it "at a terminal the operator is told that the validator user can edit that record"
+  assert_order "$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json" <<<"y")" \
+    "The validator user can edit that record" "$ARISE_AGAVE"
   it "--tag names the release to build"
-  assert_contains "$(fsys "$WORK/mv-rec-jito.responses" upgrade "${st[@]}" --tag v4.4.2-jito -- --identity "$WORK/id.json")" \
+  assert_contains "$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-jito.responses" upgrade "${st[@]}" --tag v4.4.2-jito -- --identity "$WORK/id.json" <<<"y")" \
     "--client jito --client-version v4.4.2-jito --restart --identity $WORK/id.json"
-  out="$(fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json")"
+  out="$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-jito.responses" agave "${st[@]}" -- --identity "$WORK/id.json" <<<"y")"
   it "arise.sh keeps no copy of the validator.sh it replaces, so one is made first"
   assert_contains "$out" "The validator.sh there now is kept as /home/sol/validator.sh.before-arise."
   grep -v 'cp -p' "$WORK/mv-rec-jito.responses" > "$WORK/mv-rec-nocopy.responses"
-  out="$(fsys "$WORK/mv-rec-nocopy.responses" agave "${st[@]}" -- --identity "$WORK/id.json"; echo "rc=$?")"
+  out="$(HEXIS_ASSUME_TTY=1 fsys "$WORK/mv-rec-nocopy.responses" agave "${st[@]}" -- --identity "$WORK/id.json" <<<"y"; echo "rc=$?")"
   it "and arise.sh is not run when the copy could not be made"
   assert_contains "$out" "not running arise.sh without one"
   assert_not_contains "$out" "FAKE"
@@ -4285,7 +4554,11 @@ SEL
   assert_contains "$out" "each as host:port, with no http:// in front"
   assert_contains "$out" "Nothing was changed."
   assert_not_contains "$out" "FAKE"
-  out="$(ssys '\e[B\e[B\e[B\e[B\r')"
+  out="$(ssys '\e[B\e[B\e[B\e[B\rfd\r')"
+  it "the fifth is the move to FireBAM, which asks for the binary you built from Jito's source"
+  assert_contains "$out" "Path to the FireBAM binary you built"
+  assert_contains "$out" "FAKE reawaken.sh upgrade --host 1.2.3.4 --ssh-key $WORK/key --bam --fd-binary fd"
+  out="$(ssys '\e[B\e[B\e[B\e[B\e[B\r')"
   it "the last line leaves the host as it is"
   assert_contains "$out" "Nothing was changed."
   assert_not_contains "$out" "FAKE"
@@ -4548,6 +4821,24 @@ STUB
     '\nagave_since=273600\ndisk_ledger=61% 1.2T\ndisk_accounts=40% 800G\ndisk_root=20% 150G\nclock_synced=yes\nreboot_required=yes\nperch_active=active' > "$WORK/hl-ok.responses"
   out=$(STUB_RESPONSES="$WORK/hl-ok.responses" STUB_LOG="$WORK/hl-ok.log" system "${hl[@]}")
 
+  # What the host answers is never arithmetic: bash would evaluate a name
+  # there, and a subscript's command substitution with it.
+  { hl_host 'rpc=up\nbehind=0\nleader_total=8\nleader_left=4\nleader_in=ADMIN_CANDIDATE' ''
+    printf '%s\n' '*monarch@1.2.3.4 true|@fail' "*admin-candidates*|HOME[\$(touch $WORK/arith-ran)]"; } > "$WORK/hl-arith.responses"
+  arith_out=$(STUB_RESPONSES="$WORK/hl-arith.responses" system "${hl[@]}"; echo "rc=$?")
+  it "a leader-slot answer that is not a number is not evaluated"
+  assert_eq "$(test -e "$WORK/arith-ran" && echo ran || echo clean)" "clean"
+  assert_contains "$arith_out" "rc=0"
+  assert_not_contains "$arith_out" "next in about"
+  { hl_host 'rpc=up\nbehind=0' '\nfd_release=v1\\033]0;owned\\007\\r+x\nfd_enabled=enabled\nfd_active=active\nchk_root_owner=sol\nchk_keys=/home/sol/a.json /home/sol/b'"'"';id;'"'"'.json '; } > "$WORK/hl-esc.responses"
+  esc_out=$(STUB_RESPONSES="$WORK/hl-esc.responses" system "${hl[@]}")
+  it "a release name with an escape sequence in it is not printed"
+  assert_not_contains "$esc_out" "zzspoof"
+  it "a file name that would end the quoting is kept out of the command to paste"
+  assert_contains "$esc_out" "'chmod 600 /home/sol/a.json'"
+  assert_not_contains "$esc_out" ";id;"
+  assert_contains "$esc_out" "whose names have unusual characters"
+
   it "system.sh shows which key the identity link points at, and its pubkey"
   assert_contains "$out" "Identity:        /home/sol/identity.json -> /home/sol/staked_identity.json  $HC_ID"
   it "and that this is the node the vote account votes through"
@@ -4713,6 +5004,8 @@ group "recorded arise.sh flags"
     '--swap-size $(reboot)' 'rm -rf /' '--ssh-key /tmp/planted' '--host 6.6.6.6' '--perch-label `id`' '--no-xdp')
   it "a tampered file gives only its plain flags"
   assert_eq "$(arise_flags_command "$hostile")" "--network mainnet --no-xdp"
+  it "a value that is itself a flag does not carry a never-kept flag past the check"
+  assert_eq "$(arise_flags_command "$(printf '%s\n' '--network mainnet' '--no-perch --confirm-format' '--swap-size --identity')")" "--network mainnet"
   it "a date line with anything else in it is not taken"
   assert_eq "$(arise_flags_date '# recorded 2026-01-02 $(reboot)')" ""
 
@@ -4815,6 +5108,15 @@ group "host key pinning"
   it "and never with accept-new"
   assert_not_contains "$(cat "$WORK/pin-sys-ok.log")" "accept-new"
 
+  it "a pinned run accepts that key alone, whatever else known_hosts holds for the host"
+  printf '1.2.3.4 %s\n' "$(cut -d' ' -f1,2 "$WORK/otherkey.pub")" > "$WORK/kh6"
+  KNOWN_HOSTS_FILE="$WORK/kh6" STUB_KEYSCAN="$WORK/scan" STUB_LOG="$WORK/pin-only.log" \
+    STUB_RESPONSES="$ROOT/test/fixtures/host-hexis.responses" \
+    system --host 1.2.3.4 --ssh-key "$WORK/key" --host-key-fingerprint "$HK_FP" >/dev/null
+  assert_contains "$(cat "$WORK/pin-only.log")" "UserKnownHostsFile=$WORK/arise-pinned/1.2.3.4 -o GlobalKnownHostsFile=/dev/null"
+  assert_eq "$(cat "$WORK/arise-pinned/1.2.3.4")" "1.2.3.4 $(cut -d' ' -f1,2 "$WORK/hostkey.pub")"
+  assert_not_contains "$(grep -v '^ssh-keyscan' "$WORK/pin-only.log" | grep -v 'arise-pinned')" "1.2.3.4"
+
   for script in ascend reawaken; do
     mode=upgrade; extra=(--hexis-binary "$WORK/binary")
     if [[ "$script" == reawaken ]]; then mode=status; extra=(--yes); fi
@@ -4882,7 +5184,8 @@ if should_run "exchange"; then
       printf '%s\n' "*exchange probe: from*|$from"
       printf '%s\n' "*exchange probe: to*|$to"
     } > "$WORK/$name.script-responses"
-    { [[ -n "$answers" ]] && printf '%b\n' "$answers"; printf '%s\n' "*sol@1.1.1.1*cat /mnt/ledger*vote_history*|VOTEHISTORY"; } > "$WORK/$name.responses"
+    { [[ -n "$answers" ]] && printf '%b\n' "$answers"; printf '%s\n' "*sol@1.1.1.1*cat /mnt/ledger*vote_history*|VOTEHISTORY" \
+        "*@1.1.1.1 sudo*systemctl cat firedancer|[Service]\\nExecStart=$X_FD run --config /home/sol/firedancer/config.toml"; } > "$WORK/$name.responses"
     : > "$WORK/$name.scripts"; : > "$WORK/$name.ssh"
     out="$(STUB_RESPONSES="$WORK/$name.responses" STUB_SCRIPT_RESPONSES="$WORK/$name.script-responses" \
            STUB_SCRIPT_LOG="$WORK/$name.scripts" STUB_LOG="$WORK/$name.ssh" SUDO_PASS=pw \
@@ -4896,6 +5199,11 @@ if should_run "exchange"; then
   assert_contains "$(system exchange --help)" "Usage: $ROOT/exchange.sh --from <host> --to <host>"
   assert_contains "$(system exchange --to 2.2.2.2)" "--from is required"
   assert_contains "$(system --help)" "exchange     Move the staked identity"
+  it "--version prints the version in VERSION"
+  assert_eq "$(system --version)" "arise $(cat "$ROOT/VERSION")"
+  it "an installed copy names itself by ARISE_CMD in what it prints"
+  assert_contains "$(ARISE_CMD=arise system --help)" "Usage: arise [goal]"
+  assert_contains "$(ARISE_CMD=arise system --help)" "  arise jito --host <ip>"
   it "--from and --to are required"
   assert_contains "$(exchange --to 2.2.2.2)" "--from is required"
   assert_contains "$(exchange --from 1.1.1.1)" "--to is required"
@@ -4999,8 +5307,23 @@ if should_run "exchange"; then
   assert_contains "$(cat "$WORK/f2f.ssh")" "monarch@1.1.1.1 sudo -k -S -p '' $X_FD wait --min-idle-seconds 120 --max-delinquent-stake 5 --skip-snapshot-check --config /home/sol/firedancer/config.toml"
   assert_not_contains "$(cat "$WORK/f2f.ssh")" "sol@1.1.1.1 $X_FD wait"
 
-  it "that wait is the only thing run as root"
-  assert_eq "$(grep 'sudo' "$WORK/f2f.ssh" | grep -vc ' true$')" "1"
+  it "root runs that wait and, before it, reads the unit: nothing else"
+  assert_eq "$(grep 'sudo' "$WORK/f2f.ssh" | grep -vc ' true$')" "2"
+  assert_order "$(cat "$WORK/f2f.ssh")" "monarch@1.1.1.1 sudo -k -S -p '' systemctl cat firedancer" "monarch@1.1.1.1 sudo -k -S -p '' $X_FD wait"
+
+  it "a Firedancer binary the unit does not run is never run as root"
+  x_run f2f-liar "$(x_facts "${X_FROM_FD[@]}")" "$(x_facts "${X_TO_FD[@]}")" \
+    "*@1.1.1.1 sudo*systemctl cat firedancer|ExecStart=/opt/firedancer/bin/firedancer run --config /home/sol/firedancer/config.toml" --yes
+  assert_contains "$out" "does not run $X_FD with /home/sol/firedancer/config.toml"
+  assert_not_contains "$(cat "$WORK/f2f-liar.ssh")" "wait --min-idle"
+  assert_not_contains "$(cat "$WORK/f2f-liar.ssh")" "set-identity"
+
+  it "an identity.json that cannot be repointed on the old host undoes the move"
+  EXCHANGE_RETRY_SECONDS=0 x_run a2a-nolink "$(x_facts "${X_FROM_AGAVE[@]}")" "$(x_facts "${X_TO[@]}")" \
+    "*sol@1.1.1.1 ln -sfn unstaked*|@fail\n*sol@2.2.2.2*contact-info*|Identity: $X_U2" --yes
+  assert_contains "$out" "Could not point /home/sol/identity.json at the unstaked key"
+  assert_contains "$out" "runs the staked identity again"
+  assert_not_contains "$(cat "$WORK/a2a-nolink.ssh")" "sol@2.2.2.2 $X_BIN --ledger /mnt/ledger set-identity"
   assert_not_contains "$(cat "$WORK/f2f.ssh")" "wait-for-restart-window"
 
   it "the old one lets go, its history is passed along, and the new one takes with it"

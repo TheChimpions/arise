@@ -27,6 +27,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# How this script is named in the commands it prints. An installed copy (the
+# Homebrew formula) is run as 'arise' and says so through ARISE_CMD.
+SELF="${ARISE_CMD:-$0}"
+SELF_SHORT="${ARISE_CMD:-./system.sh}"
+if [[ "${1:-}" == "--version" ]]; then
+  echo "arise $(cat "${ROOT}/VERSION" 2>/dev/null || echo unknown)"
+  exit 0
+fi
 for lib in hexis.sh firedancer.sh remote.sh; do
   if [[ ! -f "${ROOT}/lib/${lib}" ]]; then
     echo "Missing ${ROOT}/lib/${lib} — run this from a checkout, not as a lone copied file" >&2
@@ -59,17 +67,17 @@ PASS=()
 
 usage() {
   cat <<EOF
-Usage: $0 [goal] --host <ip-or-hostname> --ssh-key <path> [OPTIONS] [-- <args for the script>]
-       $0 [goal] --host <alias in your SSH config>        (address and key come from the config)
-       $0 exchange --from <host> --to <host> [OPTIONS]    (two hosts; see below)
+Usage: ${SELF} [goal] --host <ip-or-hostname> --ssh-key <path> [OPTIONS] [-- <args for the script>]
+       ${SELF} [goal] --host <alias in your SSH config>        (address and key come from the config)
+       ${SELF} exchange --from <host> --to <host> [OPTIONS]    (two hosts; see below)
 
 Without a goal: report what runs on the host and what can be done from there. At a
 terminal it then asks which of those to do, and runs it. This is the only script you need
 to run: it hands each step to the script that owns it.
 
 A new server, with no validator yet, is set up by the goal for its client (jito, agave,
-firedancer, agaveyuca or fireyuca), with your keys and choices after '--'; they go to arise.sh:
-  ./system.sh jito --host <ip> --ssh-key <path> -- --identity <staked_identity.json> \\
+firedancer, agaveyuca, fireyuca or firebam), with your keys and choices after '--'; they go to arise.sh:
+  ${SELF_SHORT} jito --host <ip> --ssh-key <path> -- --identity <staked_identity.json> \\
       --vote-account <pubkey> --network mainnet --jito-region frankfurt --bam
 
 Goals — each names the client the host should end up running:
@@ -81,6 +89,8 @@ Goals — each names the client the host should end up running:
   vanilla      Onto vanilla Firedancer, from a binary you built for the host
   agaveyuca    Onto AgaveYuca: Jito with the Yuca leader client
   fireyuca     Onto FireYuca: Firedancer with the Yuca leader client
+  firebam      Onto FireBAM: Jito's Firedancer with BAM, built on the host from Jito's source
+               (--tag names the tag; '-- --fd-binary <path>' takes a build of yours instead)
 
 The two Yuca goals need the builders the Yuca team gave you, once: after '--' as
 --yuca-builders <host:port>[,<host:port>], or typed when asked. From then on they are
@@ -90,7 +100,7 @@ Between two hosts:
   exchange     Move the staked identity from the host that is voting (--from) to a
                standby that is running and caught up (--to). Neither restarts, and
                neither host needs a key for the other. Everything after 'exchange'
-               goes to exchange.sh: '$0 exchange --help' lists its options
+               goes to exchange.sh: '${SELF} exchange --help' lists its options
 
 From an Agave-family client to any Firedancer is two steps: the goal stages it,
 and once it is staged the same goal cuts over. Between the Firedancers, and
@@ -112,6 +122,7 @@ Options:
   --agave-service <n>  Agave systemd unit (default: ${AGAVE_SERVICE})
   --print              Show the command for the goal, do not run it. Without a goal:
                        show, under each move, the command it runs
+  --version            Print the version of these scripts
   -h, --help           Show this help
 
 Everything after '--' goes to the script that is run, e.g. '-- --dry-run' or '-- --now'.
@@ -128,7 +139,7 @@ if [[ "${1:-}" == "exchange" ]]; then
 fi
 
 case "${1:-}" in
-  upgrade|hexis|firedancer|vanilla|jito|agave|agaveyuca|fireyuca) GOAL="$1"; shift ;;
+  upgrade|hexis|firedancer|vanilla|jito|agave|agaveyuca|fireyuca|firebam) GOAL="$1"; shift ;;
 esac
 
 while [[ $# -gt 0 ]]; do
@@ -163,16 +174,24 @@ done
 SOL_HOST="${SOL_USER}@${SSH_HOST}"
 VALIDATOR_SH="/home/${SOL_USER}/validator.sh"
 FD_DIR="/home/${SOL_USER}/firedancer"
-# With a fingerprint the host key is settled before the first connection. The
-# script handed over to then finds it in known_hosts.
+# With a fingerprint the host key is settled before the first connection, and
+# the script handed over to is held to the same key (ARISE_PINNED_*).
 HOST_KEY_CHECK="accept-new"
 if [[ -n "$HOST_KEY_FP" ]]; then
   pin_host_key "$SSH_HOST" "$HOST_KEY_FP" || exit 1
   HOST_KEY_CHECK="yes"
+elif ! host_key_known "$SSH_HOST"; then
+  # The report below is the first connection, and it puts the key in
+  # known_hosts: the script handed over to would then find it there and say
+  # nothing. So it is said here.
+  log_warn "${SSH_HOST} is not in known_hosts: this run trusts the host key it is shown. To check the key"
+  log_warn "first, pass --host-key-fingerprint <SHA256:...> from your provider's console."
 fi
 # Key login only, as in lib/remote.sh: a failed key never falls back to a
 # password prompt.
-SSH_OPTS=(
+SSH_OPTS=()
+[[ -n "$HOST_KEY_FP" ]] && pinned_host_opts
+SSH_OPTS+=(
   -o "StrictHostKeyChecking=${HOST_KEY_CHECK}"
   -o ConnectTimeout=10
   -o IdentitiesOnly=yes
@@ -210,8 +229,22 @@ set_host_args() {
 }
 set_host_args
 
-probe() { ssh -n "${SSH_OPTS[@]}" "$SOL_HOST" "$@" 2>/dev/null || true; }
+# run_cmd <command> — run a command built here. Each starts with ./<script>.sh,
+# which is the script beside this one; the working directory stays the
+# operator's, so a relative path given for a key or an identity still names
+# the same file.
+run_cmd() { eval "$(printf '%q' "$ROOT")/${1#./}"; }
+
+# What a probe prints is the host's own account of itself, written by the
+# validator user's login. Control characters and backslashes are dropped as it
+# arrives, so nothing read back can move the cursor, recolour or rewrite what
+# this script prints. Each value is then checked for what it is where it is used.
+probe() { ssh -n "${SSH_OPTS[@]}" "$SOL_HOST" "$@" 2>/dev/null | LC_ALL=C tr -d '\000-\010\013-\037\177\\' || true; }
 fact() { sed -n "s/^$1=//p" <<<"$FACTS" | head -1; }
+# tag_fact <key> — a fact that must be a release name, or nothing
+tag_fact() { local v; v=$(fact "$1"); [[ "$v" =~ $RE_RELEASE_TAG ]] && printf '%s' "$v"; return 0; }
+# word_fact <key> — a fact that must be one plain word (a systemd state, a user name), or nothing
+word_fact() { local v; v=$(fact "$1"); [[ "$v" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && printf '%s' "$v"; return 0; }
 
 # ---------------------------------------------------------------------------
 # What is on the host
@@ -229,7 +262,8 @@ fi
 
 # The flags arise.sh recorded on its last run here. The validator user can
 # write that file, so only lines that are a plain flag and value are taken,
-# and they are printed, never run.
+# and a command built from them is run only after the operator has been shown
+# it at a terminal and said yes.
 ARISE_RECORDED=""
 ARISE_RECORDED_ON=""
 if [[ -z "$STATE" ]]; then
@@ -297,6 +331,7 @@ echo \"fd_release=\$(readlink ${FD_DIR}/firedancer 2>/dev/null | sed -e 's|^rele
 echo \"fd_config=\$(test -f ${FD_DIR}/config.toml && echo yes || echo no)\"
 echo \"fd_arb=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[arb\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
 echo \"fd_yuca=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[tiles\.yucacl\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
+echo \"fd_bam=\$(if [ ! -r ${FD_DIR}/config.toml ]; then echo unknown; elif grep -q '^\[tiles\.bam\]' ${FD_DIR}/config.toml; then echo yes; else echo no; fi)\"
 echo \"fd_yuca_builders=\$(awk '/^[[:space:]]*\[/ { s = (\$1 == \"[tiles.yucacl]\") } s && \$1 == \"builders\" { print; exit }' ${FD_DIR}/config.toml 2>/dev/null | grep -oE '\"[^\"]*\"' | tr -d '\"' | paste -sd, -)\"
 echo \"yuca_release=\$(readlink /home/${SOL_USER}/${YUCA_DIR_NAME}/agave-validator 2>/dev/null | sed -e 's|^releases/||' -e 's|/agave-validator\$||')\"
 echo \"fd_signer=\$(test -e ${FD_DIR}/arb-signer.json && echo yes || echo no)\"
@@ -360,10 +395,16 @@ RE_VERSION_LINE='^[a-z-]+ ([0-9]+\.[0-9]+\.[0-9]+)( |$)'
 [[ "$(fact agave_version)" =~ $RE_VERSION_LINE ]] && AGAVE_VERSION="${BASH_REMATCH[1]}"
 # health <key> — a number or a plain word from the health answer, or nothing
 health() { local v; v=$(sed -n "s/^$1=//p" <<<"$HEALTH" | head -1); [[ "$v" =~ ^[a-z0-9]{1,20}$ ]] && printf '%s' "$v"; return 0; }
+# num_health <key> — a health answer that must be a number, or nothing. Only
+# this form goes into arithmetic: bash evaluates a name there, and what a
+# name holds.
+num_health() { local v; v=$(health "$1"); [[ "$v" =~ ^[0-9]{1,12}$ ]] && printf '%s' "$v"; return 0; }
 # num_fact <key> — a fact that must be a number, or nothing
 num_fact() { local v; v=$(fact "$1"); [[ "$v" =~ ^[0-9]{1,12}$ ]] && printf '%s' "$v"; return 0; }
 human_secs() {
   local s="$1"
+  [[ "$s" =~ ^[0-9]{1,12}$ ]] || return 0
+  s=$((10#$s))
   if (( s >= 86400 )); then echo "$((s / 86400))d $((s % 86400 / 3600))h"
   elif (( s >= 3600 )); then echo "$((s / 3600))h $((s % 3600 / 60))m"
   elif (( s >= 60 )); then echo "$((s / 60))m"
@@ -414,8 +455,8 @@ report_health() {
     absent)     echo "  Vote account:    ${VOTE_PUBKEY} is not among the vote accounts this node knows" ;;
   esac
   if [[ -n "$(health leader_total)" ]]; then
-    if [[ -n "$(health leader_in)" ]]; then
-      line="next in about $(human_secs $(( $(health leader_in) * 2 / 5 ))); $(health leader_left) left of $(health leader_total) this epoch"
+    if [[ -n "$(num_health leader_in)" ]]; then
+      line="next in about $(human_secs $(( 10#$(num_health leader_in) * 2 / 5 ))); $(health leader_left) left of $(health leader_total) this epoch"
     elif [[ "$(health leader_total)" == "0" ]]; then
       line="none this epoch for this identity"
     else
@@ -467,13 +508,17 @@ ADMIN_MISSING=false
 if [[ -n "$FACTS" ]] && ! $ADMIN_USER_SET && ! admin_login "$ADMIN_USER" true; then
   ADMIN_FOUND=""
   ADMIN_SUDO=""
-  for candidate in $(probe ": admin-candidates
-awk -F: -v me='${SOL_USER}' '\$3 >= 1000 && \$3 < 60000 && \$1 != me && \$7 !~ /(nologin|false)\$/ { print \$1 }' /etc/passwd | head -4"); do
-    [[ "$candidate" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || continue
-    ADMIN_SUDO=$(admin_login "$candidate" ": admin-sudo
+  ADMIN_TRIED=0
+  while IFS= read -r ADMIN_CANDIDATE; do
+    # The list is the validator user's answer: a name is taken only when it is
+    # a plain user name and not that user, and no more than four are tried.
+    [[ "$ADMIN_CANDIDATE" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$ADMIN_CANDIDATE" != "$SOL_USER" ]] || continue
+    ADMIN_TRIED=$((ADMIN_TRIED + 1)); [[ $ADMIN_TRIED -le 4 ]] || break
+    ADMIN_SUDO=$(admin_login "$ADMIN_CANDIDATE" ": admin-sudo
 if sudo -k -n true 2>/dev/null; then echo nopass; elif id -nG | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel'; then echo pass; fi" || true)
-    if [[ "$ADMIN_SUDO" == "nopass" || "$ADMIN_SUDO" == "pass" ]]; then ADMIN_FOUND="$candidate"; break; fi
-  done
+    if [[ "$ADMIN_SUDO" == "nopass" || "$ADMIN_SUDO" == "pass" ]]; then ADMIN_FOUND="$ADMIN_CANDIDATE"; break; fi
+  done < <(probe ": admin-candidates
+awk -F: -v me='${SOL_USER}' '\$3 >= 1000 && \$3 < 60000 && \$1 != me && \$7 !~ /(nologin|false)\$/ { print \$1 }' /etc/passwd | head -4")
   if [[ -n "$ADMIN_FOUND" ]]; then
     ADMIN_NOTE="${ADMIN_FOUND}, with $([[ "$ADMIN_SUDO" == "nopass" ]] && echo "passwordless sudo" || echo "sudo by password") — there is no '${ADMIN_USER}' login for this key"
     ADMIN_USER="$ADMIN_FOUND"
@@ -489,11 +534,13 @@ fi
 # not be read is not reported on.
 # ---------------------------------------------------------------------------
 HOST_FINDINGS=()
+ROOT_OWNER_ODD=""
+[[ -n "$(fact chk_root_owner)" && -z "$(word_fact chk_root_owner)" ]] && ROOT_OWNER_ODD="a user with an unusual name"
 HOST_CHECKED=false
-[[ -n "$(fact chk_root_owner)$(fact chk_groups)$(fact chk_ufw)" ]] && HOST_CHECKED=true
-ADMIN_SSH="ssh -o IdentitiesOnly=yes -i ${SSH_KEY} ${ADMIN_USER}@${SSH_HOST}"
-if [[ -n "$(fact chk_root_owner)" && "$(fact chk_root_owner)" != "root" ]]; then
-  HOST_FINDINGS+=("/ is owned by $(fact chk_root_owner), not root: its owner can swap out /etc or /usr and become root|${ADMIN_SSH} 'sudo chown root:root /'")
+[[ -n "$(word_fact chk_root_owner)$(fact chk_groups)$(fact chk_ufw)" ]] && HOST_CHECKED=true
+ADMIN_SSH="ssh -o IdentitiesOnly=yes -i $(printf '%q' "$SSH_KEY") ${ADMIN_USER}@${SSH_HOST}"
+if [[ -n "$(fact chk_root_owner)" && "$(word_fact chk_root_owner)" != "root" ]]; then
+  HOST_FINDINGS+=("/ is owned by $(word_fact chk_root_owner || true)${ROOT_OWNER_ODD}, not root: its owner can swap out /etc or /usr and become root|${ADMIN_SSH} 'sudo chown root:root /'")
 fi
 if grep -qw docker <<<"$(fact chk_groups)"; then
   HOST_FINDINGS+=("${SOL_USER} is in the docker group, which is root in all but name|${ADMIN_SSH} 'sudo gpasswd -d ${SOL_USER} docker'   (jag-snap is then managed through sudo)")
@@ -505,7 +552,22 @@ if [[ "$(fact chk_ufw)" == "inactive" ]]; then
   HOST_FINDINGS+=("the firewall (ufw) is not enabled|arise.sh sets it up; or by hand: ${ADMIN_SSH} 'sudo ufw status'")
 fi
 if [[ -n "$(fact chk_keys | tr -d ' ')" ]]; then
-  HOST_FINDINGS+=("readable by other users: $(fact chk_keys | sed 's/ *$//')|ssh -o IdentitiesOnly=yes -i ${SSH_KEY} ${SOL_HOST} 'chmod 600 $(fact chk_keys | sed 's/ *$//')'")
+  # File names are the validator user's to choose and the fix is a command to
+  # paste, so only plain paths are named in it.
+  LOOSE_KEYS=""; LOOSE_ODD=false
+  set -f   # a name with a * in it is a name, not a pattern for this machine's files
+  # shellcheck disable=SC2046
+  set -- $(fact chk_keys)
+  set +f
+  for loose_key in "$@"; do
+    if [[ "$loose_key" =~ $RE_HOST_PATH ]]; then LOOSE_KEYS+="${LOOSE_KEYS:+ }${loose_key}"; else LOOSE_ODD=true; fi
+  done
+  if [[ -n "$LOOSE_KEYS" ]]; then
+    HOST_FINDINGS+=("readable by other users: ${LOOSE_KEYS}|ssh -o IdentitiesOnly=yes -i $(printf '%q' "$SSH_KEY") ${SOL_HOST} 'chmod 600 ${LOOSE_KEYS}'")
+  fi
+  if $LOOSE_ODD; then
+    HOST_FINDINGS+=("readable by other users: .json files in /home/${SOL_USER} whose names have unusual characters|look at them on the host: ls -l /home/${SOL_USER}")
+  fi
 fi
 
 report_host() {
@@ -532,16 +594,21 @@ report_host() {
 # operator made, told apart by whether its config has an [arb] table.
 FD_IS_VANILLA=false
 FD_IS_YUCA=false
+FD_IS_BAM=false
 if [[ "$(fact fd_config)" == "yes" && "$(fact fd_arb)" == "no" ]]; then
-  # FireYuca is known by the Yuca client's table in its config
-  if [[ "$(fact fd_yuca)" == "yes" ]]; then FD_IS_YUCA=true; else FD_IS_VANILLA=true; fi
+  # FireYuca is known by the Yuca client's table in its config, FireBAM by BAM's
+  if [[ "$(fact fd_yuca)" == "yes" ]]; then FD_IS_YUCA=true
+  elif [[ "$(fact fd_bam)" == "yes" ]]; then FD_IS_BAM=true
+  else FD_IS_VANILLA=true; fi
 fi
+$FD_IS_BAM && FD_FLAVOR_LABEL="$FD_BAM_LABEL"
 $FD_IS_VANILLA && FD_FLAVOR_LABEL="$FD_VANILLA_LABEL"
 $FD_IS_YUCA && FD_FLAVOR_LABEL="$YUCA_FIRE_LABEL"
 # The same, as it is named in the middle of a sentence
 FD_SHORT="the Hexis Concorde"
 $FD_IS_VANILLA && FD_SHORT="vanilla Firedancer"
 $FD_IS_YUCA && FD_SHORT="FireYuca"
+$FD_IS_BAM && FD_SHORT="FireBAM"
 
 # The builders this host's Yuca client is given, wherever they are written
 # down: validator.sh on an AgaveYuca host, the Firedancer config on a FireYuca
@@ -550,7 +617,7 @@ YUCA_HOST_BUILDERS=$(fd_vsh_flag "$VSH" "--yuca-builders")
 [[ -z "$YUCA_HOST_BUILDERS" ]] && YUCA_HOST_BUILDERS=$(fact fd_yuca_builders)
 [[ -z "$YUCA_HOST_BUILDERS" && " ${ARISE_RECORDED} " =~ \ --yuca-builders\ ([^ ]+)\  ]] && YUCA_HOST_BUILDERS="${BASH_REMATCH[1]}"
 if [[ -n "$YUCA_HOST_BUILDERS" ]] && ! yuca_check_builders "$YUCA_HOST_BUILDERS" 2>/dev/null; then YUCA_HOST_BUILDERS=""; fi
-YUCA_RELEASE=$(fact yuca_release)
+YUCA_RELEASE=$(tag_fact yuca_release)
 [[ "$YUCA_RELEASE" =~ $RE_RELEASE_TAG ]] || YUCA_RELEASE=""
 
 case "$SOURCE" in
@@ -599,6 +666,30 @@ elif [[ -n "$FACTS" ]]; then
   esac
 fi
 
+# FireBAM is built on the host from a tag of Jito's source: the one named with
+# --tag, else the newest release that is not a prerelease.
+NEW_FIREBAM=""
+if [[ -n "$TAG" ]]; then
+  [[ "$TAG" =~ $RE_FD_SOURCE_TAG ]] && NEW_FIREBAM="$TAG"
+elif [[ -n "$FACTS" ]] && { [[ -z "$GOAL" || "$GOAL" == "firebam" ]] || { [[ "$GOAL" == "upgrade" ]] && $FD_IS_BAM; }; }; then
+  # On mainnet only a release Jito's notes call mainnet ready
+  if $NOT_MAINNET; then NEW_FIREBAM=$(fd_bam_latest_tag other || true); else NEW_FIREBAM=$(fd_bam_latest_tag mainnet || true); fi
+fi
+# fd_source_arg <bam|vanilla> — how the binary of a source-only Firedancer gets
+# onto the host, added to CMD: the binary you pass after '--', else a build on
+# the host at a tag. Vanilla Firedancer is built there only when --tag names one.
+fd_source_arg() {
+  local tag=""
+  if pass_has --fd-binary; then NEED+="${NEED:+ }fd-binary"; return 0; fi
+  if [[ -n "$TAG" && ! "$TAG" =~ $RE_FD_SOURCE_TAG ]]; then
+    CMD=""; NEED=""
+    NOTE="--tag ${TAG} is not a tag of the source to build (v<year>.<minor>.<patch>, e.g. v26.11.4)"
+    return 0
+  fi
+  if [[ "$1" == "bam" ]]; then tag="$NEW_FIREBAM"; else tag="$TAG"; fi
+  if [[ -n "$tag" ]]; then CMD+=" --fd-build '${tag}'"; else NEED+="${NEED:+ }fd-binary"; fi
+}
+
 # ---------------------------------------------------------------------------
 # Routing: goal -> the one command that moves this host towards it
 # ---------------------------------------------------------------------------
@@ -608,7 +699,7 @@ fi
 # ARISE_GUESSED (the arise.sh flags were read back from validator.sh, not
 # recorded by arise.sh) and ARISE_BLOCKED (the move is arise.sh's and its
 # flags could not be worked out).
-ALL_GOALS="upgrade hexis firedancer vanilla jito agave agaveyuca fireyuca"
+ALL_GOALS="upgrade hexis firedancer vanilla jito agave agaveyuca fireyuca firebam"
 pass_has() { local a; for a in ${PASS[@]+"${PASS[@]}"}; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
 # A host set up for Firedancer alone has a validator.sh, as the record of its
 # settings, and no Agave client behind it: nothing to roll back to or to stop.
@@ -719,8 +810,8 @@ arise_flags_from_host() {
 arise_blocked_cmd() {
   local extra=""
   [[ "$1" == "agaveyuca" ]] && extra=" --yuca-builders ${YUCA_HOST_BUILDERS:-<host:port>[,<host:port>]}"
-  printf './system.sh %s %s%s -- --identity <staked_identity.json> --vote-account %s --network %s%s' \
-    "$1" "$SYSTEM_ARGS" "${TAG:+ --tag ${TAG}}" "${VOTE_PUBKEY:-<pubkey>}" "${HOST_NETWORK:-<mainnet|testnet>}" "$extra"
+  printf '%s %s %s%s -- --identity <staked_identity.json> --vote-account %s --network %s%s' \
+    "$SELF_SHORT" "$1" "$SYSTEM_ARGS" "${TAG:+ --tag ${TAG}}" "${VOTE_PUBKEY:-<pubkey>}" "${HOST_NETWORK:-<mainnet|testnet>}" "$extra"
 }
 
 route() {
@@ -732,14 +823,15 @@ route() {
     return 0
   fi
   # Which Firedancer is in ${FD_DIR}, when one is
-  if [[ -n "$(fact fd_release)" && "$(fact fd_config)" == "yes" ]]; then
+  if [[ -n "$(tag_fact fd_release)" && "$(fact fd_config)" == "yes" ]]; then
     fd_staged="concorde"
     $FD_IS_VANILLA && fd_staged="vanilla"
     $FD_IS_YUCA && fd_staged="yuca"
+    $FD_IS_BAM && fd_staged="bam"
   fi
   # A cutover that needed a reboot for huge pages: Firedancer came up by itself
   # and the last steps (jag-snap, perch's endpoints) are still to do.
-  if [[ "$STATE" == "firedancer" && "$(fact fd_active)" == "active" ]] \
+  if [[ "$STATE" == "firedancer" && "$(word_fact fd_active)" == "active" ]] \
      && [[ "$(fact jag_snap)" == "up" || "$(fact perch_local)" == "yes" ]]; then
     unfinished=true
   fi
@@ -751,18 +843,22 @@ route() {
           if $FD_IS_YUCA; then
             if [[ -n "$TAG" && -z "$NEW_YUCA_FD" ]]; then NOTE="--tag ${TAG} is not a FireYuca release (v<Firedancer>+fireyuca.<N>)"
             elif [[ -z "$NEW_YUCA_FD" ]]; then NOTE="could not read the newest FireYuca release — pass --tag"
-            elif [[ "$NEW_YUCA_FD" == "$(fact fd_release)" ]]; then NOTE="already on ${NEW_YUCA_FD}"
+            elif [[ "$NEW_YUCA_FD" == "$(tag_fact fd_release)" ]]; then NOTE="already on ${NEW_YUCA_FD}"
             else CMD="./reawaken.sh upgrade ${HOST_ARGS} --fd-tag '${NEW_YUCA_FD}'"; fi
-          elif $FD_IS_VANILLA && [[ -n "$TAG" ]]; then
-            NOTE="vanilla Firedancer has no releases to name with --tag: it is upgraded from a binary you built. For a Hexis release the goal is 'firedancer'"
+          elif $FD_IS_VANILLA && [[ -n "$TAG" && ! "$TAG" =~ $RE_FD_SOURCE_TAG ]]; then
+            NOTE="vanilla Firedancer has no releases to name with --tag: it is upgraded from a binary you built, or built on the host from a source tag (v26.11.4). For a Hexis release the goal is 'firedancer'"
+          elif $FD_IS_BAM && ! pass_has --fd-binary && [[ -n "$NEW_FIREBAM" && "${NEW_FIREBAM}+firebam" == "$(tag_fact fd_release)" ]]; then
+            NOTE="already on ${NEW_FIREBAM}"
+          elif $FD_IS_BAM; then
+            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; fd_source_arg bam
           elif $FD_IS_VANILLA; then
-            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; NEED="fd-binary"
+            CMD="./reawaken.sh upgrade ${HOST_ARGS}"; fd_source_arg vanilla
           elif [[ -z "$NEW_FD" ]]; then NOTE="could not read the release list — pass --tag"
-          elif [[ "$NEW_FD" == "$(fact fd_release)" ]]; then NOTE="already on ${NEW_FD}"
+          elif [[ "$NEW_FD" == "$(tag_fact fd_release)" ]]; then NOTE="already on ${NEW_FD}"
           else CMD="./reawaken.sh upgrade ${HOST_ARGS} --fd-tag '${NEW_FD}'"; fi ;;
         hexis)
           if [[ -z "$NEW_AGAVE" ]]; then NOTE="could not read the release list — pass --tag"
-          elif [[ "$NEW_AGAVE" == "$(fact agave_release)" ]]; then NOTE="already on ${NEW_AGAVE}"
+          elif [[ "$NEW_AGAVE" == "$(tag_fact agave_release)" ]]; then NOTE="already on ${NEW_AGAVE}"
           else CMD="./ascend.sh upgrade ${HOST_ARGS} --hexis-tag '${NEW_AGAVE}' --restart"; fi ;;
         yuca)
           if [[ -n "$TAG" && -z "$NEW_YUCA_AGAVE" ]]; then NOTE="--tag ${TAG} is not an AgaveYuca release (<jito-solana tag>+agaveyuca.<N>)"
@@ -806,11 +902,16 @@ route() {
         # Without a tag arise.sh takes the newest release itself
         yuca_arise_route
       fi ;;
-    firedancer|vanilla|fireyuca)
+    firedancer|vanilla|fireyuca|firebam)
       want="concorde"; other="vanilla"
       [[ "$1" == "vanilla" ]] && { want="vanilla"; other="firedancer"; }
+      if [[ "$1" == "firebam" ]]; then
+        want="bam"
+        case "$fd_staged" in concorde) other="firedancer" ;; yuca) other="fireyuca" ;; *) other="vanilla" ;; esac
+      fi
+      if [[ "$fd_staged" == "bam" && "$1" != "firebam" ]]; then other="firebam"; fi
       if [[ "$1" == "fireyuca" ]]; then
-        want="yuca"; other="${fd_staged/concorde/firedancer}"
+        want="yuca"; other="${fd_staged/concorde/firedancer}"; [[ "$fd_staged" == "bam" ]] && other="firebam"
         if [[ -n "$TAG" && -z "$NEW_YUCA_FD" ]]; then
           NOTE="--tag ${TAG} is not a FireYuca release (v<Firedancer>+fireyuca.<N>)"
           return 0
@@ -827,8 +928,10 @@ route() {
         # The other Firedancer runs here: one restart moves between the two
         if $unfinished; then
           NOTE="the cutover to ${FD_FLAVOR_LABEL} is not finished: finish it first (goal: ${other})"
+        elif [[ "$want" == "bam" ]]; then
+          CMD="./reawaken.sh upgrade ${HOST_ARGS} --bam"; fd_source_arg bam
         elif [[ "$want" == "vanilla" ]]; then
-          CMD="./reawaken.sh upgrade ${HOST_ARGS} --vanilla"; NEED="fd-binary"
+          CMD="./reawaken.sh upgrade ${HOST_ARGS} --vanilla"; fd_source_arg vanilla
         elif [[ "$want" == "yuca" ]]; then
           # Without a tag reawaken.sh takes the newest release itself
           CMD="./reawaken.sh upgrade ${HOST_ARGS} --yuca${NEW_YUCA_FD:+ --fd-tag '${NEW_YUCA_FD}'}"
@@ -840,11 +943,14 @@ route() {
         fi
       elif [[ "$fd_staged" == "$want" ]]; then
         CMD="./reawaken.sh cutover ${HOST_ARGS}"
-        if has_agave_client; then NOTE="$(fact fd_release) is staged; this stops ${SOURCE_LABEL} and starts it"
-        else NOTE="$(fact fd_release) is staged and nothing is running; this starts it"; fi
-      elif [[ "$want" == "vanilla" ]]; then
-        CMD="./reawaken.sh stage ${HOST_ARGS} --vanilla"; NEED="fd-binary"
+        if has_agave_client; then NOTE="$(tag_fact fd_release) is staged; this stops ${SOURCE_LABEL} and starts it"
+        else NOTE="$(tag_fact fd_release) is staged and nothing is running; this starts it"; fi
+      elif [[ "$want" == "bam" ]]; then
         NOTE="stages only; run the same goal again to cut over"
+        CMD="./reawaken.sh stage ${HOST_ARGS} --bam"; fd_source_arg bam
+      elif [[ "$want" == "vanilla" ]]; then
+        NOTE="stages only; run the same goal again to cut over"
+        CMD="./reawaken.sh stage ${HOST_ARGS} --vanilla"; fd_source_arg vanilla
       elif [[ "$want" == "yuca" ]]; then
         CMD="./reawaken.sh stage ${HOST_ARGS} --yuca${NEW_YUCA_FD:+ --fd-tag '${NEW_YUCA_FD}'}"
         yuca_builders_arg
@@ -968,8 +1074,8 @@ ask_builders() {
 UNFINISHED=false
 if [[ "$STATE" != "unreachable" && "$STATE" != "fresh" && -z "${ARISE_FLAGS:-}" ]] && pass_has --identity && pass_has --vote-account; then
   case "$GOAL" in
-    jito|agave|firedancer|agaveyuca|fireyuca)
-      if [[ "$(fact agave_active)" != "active" && "$(fact fd_active)" != "active" ]]; then
+    jito|agave|firedancer|agaveyuca|fireyuca|firebam)
+      if [[ "$(word_fact agave_active)" != "active" && "$(word_fact fd_active)" != "active" ]]; then
         STATE="fresh"
         UNFINISHED=true
       fi
@@ -995,8 +1101,8 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
     if [[ -z "$GOAL" ]]; then
       echo ""
       echo -e "  ${BOLD}Set it up from here? Which client should it run?${NC}"
-      NEW_CLIENTS=(jito agave fireyuca agaveyuca firedancer)
-      NEW_LABELS=("Jito" "plain Agave" "FireYuca: Firedancer with the Yuca leader client" "AgaveYuca: Jito with the Yuca leader client" "Firedancer with the Hexis Concorde")
+      NEW_CLIENTS=(jito agave fireyuca agaveyuca firedancer firebam)
+      NEW_LABELS=("Jito" "plain Agave" "FireYuca: Firedancer with the Yuca leader client" "AgaveYuca: Jito with the Yuca leader client" "Firedancer with the Hexis Concorde" "FireBAM: Jito's Firedancer with BAM, built on the server from Jito's source")
       for i in "${!NEW_CLIENTS[@]}"; do
         printf '    %b%d)%b %-11s %s\n' "$BOLD" "$((i + 1))" "$NC" "${NEW_CLIENTS[$i]}" "${NEW_LABELS[$i]}"
       done
@@ -1014,7 +1120,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
       fi
     fi
     case "$GOAL" in
-      jito|agave|firedancer|agaveyuca|fireyuca)
+      jito|agave|firedancer|agaveyuca|fireyuca|firebam)
         echo "  A new server needs a few things from you. Enter on an empty line stops, with nothing changed."
         ask_file --identity "your staked_identity.json"
         ask_value --vote-account "Vote account (its public key)" "$RE_PUBKEY" "A base58 public key, 32 to 44 characters"
@@ -1028,7 +1134,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
         fi
         echo ""
         echo "  The same, without the questions:"
-        echo "    ./system.sh ${GOAL} ${SYSTEM_ARGS} --$(printf ' %q' "${PASS[@]}")"
+        echo "    ${SELF_SHORT} ${GOAL} ${SYSTEM_ARGS} --$(printf ' %q' "${PASS[@]}")"
         IFS= read -rp "  Set up ${SSH_HOST} as ${GOAL} now? [y/N]: " answer || answer=""
         echo ""
         if [[ "$answer" != "y" && "$answer" != "Y" && "$answer" != "yes" ]]; then
@@ -1042,7 +1148,7 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
   # can be added from here: ssh itself asks for the password, once, so a wrong
   # one is a single failed login and nothing typed passes through this script.
   if [[ "$STATE" == "unreachable" ]] && ! $PRINT_ONLY && ! pass_has --dry-run && hexis_can_prompt \
-     && [[ "$GOAL" =~ ^(jito|agave|firedancer|agaveyuca|fireyuca)$ ]] && pass_has --identity && pass_has --vote-account; then
+     && [[ "$GOAL" =~ ^(jito|agave|firedancer|agaveyuca|fireyuca|firebam)$ ]] && pass_has --identity && pass_has --vote-account; then
     KEY_USER="$(pass_value --root-user || true)"; KEY_USER="${KEY_USER:-root}"
     KEY_ERR=""
     if ! KEY_ERR=$(ssh "${SSH_OPTS[@]}" "${KEY_USER}@${SSH_HOST}" true 2>&1 </dev/null) \
@@ -1081,15 +1187,29 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
     fi
   fi
   case "$GOAL" in
-    jito|agave|firedancer|agaveyuca|fireyuca)
+    jito|agave|firedancer|agaveyuca|fireyuca|firebam)
       if pass_has --identity && pass_has --vote-account; then
         case "$GOAL" in
+          firebam)
+            CMD="./arise.sh ${ARISE_HOST_ARGS} --client firedancer --bam"
+            # Built on the server from Jito's source, unless you pass a binary
+            if ! pass_has --fd-binary && ! pass_has --fd-build; then
+              NEW_FIREBAM="$TAG"
+              [[ -n "$NEW_FIREBAM" ]] || NEW_FIREBAM=$(fd_bam_latest_tag "$(pass_value --network || echo mainnet)" || true)
+              if [[ ! "$NEW_FIREBAM" =~ $RE_FD_SOURCE_TAG ]]; then
+                if [[ -n "$TAG" ]]; then log_error "--tag ${TAG} is not a tag of the FireBAM source to build (e.g. v26.11.4)"
+                else log_error "Could not find a release of ${FD_BAM_REPO} to build for this cluster (on mainnet, one its notes call mainnet ready): name the tag to build with --tag, or pass '-- --fd-binary <path>'"; fi
+                exit 1
+              fi
+              CMD+=" --fd-build $(printf '%q' "$NEW_FIREBAM")"
+            fi ;;
           agaveyuca) CMD="./arise.sh ${ARISE_HOST_ARGS} --client jito --yuca" ;;
           fireyuca)  CMD="./arise.sh ${ARISE_HOST_ARGS} --client firedancer --yuca" ;;
           *)         CMD="./arise.sh ${ARISE_HOST_ARGS} --client ${GOAL}" ;;
         esac
         if [[ -n "$TAG" ]]; then
           case "$GOAL" in
+            firebam)             ;;
             firedancer|fireyuca) CMD+=" --fd-tag $(printf '%q' "$TAG")" ;;
             agaveyuca)           CMD+=" --yuca-tag $(printf '%q' "$TAG")" ;;
             *)                   CMD+=" --client-version $(printf '%q' "$TAG")" ;;
@@ -1102,13 +1222,12 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
         fi
         log_info "Running: ${CMD}"
         echo ""
-        cd "$ROOT"
         rc=0
-        eval "${CMD}" || rc=$?
+        run_cmd "${CMD}" || rc=$?
         echo ""
         if [[ $rc -ne 0 ]]; then
           log_error "'${GOAL}' did not finish (exit ${rc})."
-          log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+          log_error "See what state the host is in:  ${SELF} ${SYSTEM_ARGS}"
         fi
         exit "$rc"
       fi
@@ -1116,15 +1235,15 @@ if [[ "$STATE" == "unreachable" || "$STATE" == "fresh" ]]; then
       ;;
   esac
   NEW_GOAL="jito"
-  case "$GOAL" in agave|firedancer|agaveyuca|fireyuca) NEW_GOAL="$GOAL" ;; esac
+  case "$GOAL" in agave|firedancer|agaveyuca|fireyuca|firebam) NEW_GOAL="$GOAL" ;; esac
   NEW_EXTRA=""
   [[ "$NEW_GOAL" == *yuca ]] && NEW_EXTRA=" --yuca-builders <host:port>[,<host:port>]"
   echo ""
-  echo "  ./system.sh ${NEW_GOAL} ${SYSTEM_ARGS} -- \\"
+  echo "  ${SELF_SHORT} ${NEW_GOAL} ${SYSTEM_ARGS} -- \\"
   echo "      --identity <staked_identity.json> --vote-account <pubkey> \\"
   echo "      --commission-bps <bps> --network mainnet${NEW_EXTRA}"
   echo ""
-  echo "  The goal is the client: jito, agave, firedancer, agaveyuca or fireyuca. Everything after '--' goes to"
+  echo "  The goal is the client: jito, agave, firedancer, agaveyuca, fireyuca or firebam. Everything after '--' goes to"
   echo "  arise.sh, which sets the server up (./arise.sh --help), e.g. --jito-region frankfurt --bam"
   [[ -n "$GOAL" ]] && exit 1
   exit 0
@@ -1154,9 +1273,9 @@ fi
 # Report
 # ---------------------------------------------------------------------------
 describe_fd() {
-  if [[ -z "$(fact fd_release)" ]]; then echo "not installed"
-  elif [[ "$STATE" == "firedancer" ]]; then echo "$(fact fd_release), firedancer.service $(fact fd_active)"
-  else echo "$(fact fd_release) staged, not running"; fi
+  if [[ -z "$(tag_fact fd_release)" ]]; then echo "not installed"
+  elif [[ "$STATE" == "firedancer" ]]; then echo "$(tag_fact fd_release), firedancer.service $(word_fact fd_active)"
+  else echo "$(tag_fact fd_release) staged, not running"; fi
 }
 
 # paint — colour for the report, when colour is on; otherwise the text goes
@@ -1179,7 +1298,7 @@ paint() {
     -e "s/(8[0-9]% used)/${y}\\1${n}/g" \
     -e "s/^(    )(!)(  )/\\1${y}\\2${n}\\3/" \
     -e "s/^(       fix: )(.*)$/${d}\\1${n}\\2/" \
-    -e "s/^(    )(upgrade|hexis|firedancer|vanilla|jito|agaveyuca|fireyuca|agave)( +)/\\1${b}${g}\\2${n}\\3/" \
+    -e "s/^(    )(upgrade|hexis|firedancer|vanilla|jito|agaveyuca|fireyuca|firebam|agave)( +)/\\1${b}${g}\\2${n}\\3/" \
     -e "s/^( +)([^ ]*system\\.sh .*)$/\\1${c}\\2${n}/" \
     -e "s/^( +runs: .*)$/${d}\\1${n}/"
 }
@@ -1191,13 +1310,13 @@ print_report() {
   echo "  Host:            ${SOL_HOST}${HOST_ALIAS:+  (${HOST_ALIAS})}"
   if [[ "$STATE" == "firedancer" ]]; then
     echo "  Runs:            ${FD_FLAVOR_LABEL}"
-    echo "  Agave:           ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}, ${AGAVE_SERVICE}.service $(fact agave_active) (kept for going back)"
+    echo "  Agave:           ${SOURCE_LABEL}${HEXIS_DIR:+ $(tag_fact agave_release)}, ${AGAVE_SERVICE}.service $(word_fact agave_active) (kept for going back)"
   else
     # A Hexis host is named by its release; any other by the version that is running
     local runs_version=""
     [[ -z "$HEXIS_DIR" && -n "$AGAVE_VERSION" ]] && runs_version=" ${AGAVE_VERSION}"
     [[ "$SOURCE" == "yuca" && -n "$YUCA_RELEASE" ]] && runs_version=" ${YUCA_RELEASE}"
-    echo "  Runs:            ${SOURCE_LABEL}${HEXIS_DIR:+ $(fact agave_release)}${runs_version}, ${AGAVE_SERVICE}.service $(fact agave_active)"
+    echo "  Runs:            ${SOURCE_LABEL}${HEXIS_DIR:+ $(tag_fact agave_release)}${runs_version}, ${AGAVE_SERVICE}.service $(word_fact agave_active)"
   fi
   echo "  Firedancer:      $(describe_fd)"
   report_health
@@ -1215,28 +1334,36 @@ print_report | paint
 describe() {
   DESC=""
   case "$CMD" in
-    *"ascend.sh upgrade"*)    DESC="Upgrade the Hexis Agave client, $(fact agave_release) -> ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
+    *"ascend.sh upgrade"*)    DESC="Upgrade the Hexis Agave client, $(tag_fact agave_release) -> ${NEW_AGAVE}. Restarts the validator at a safe window" ;;
     *"ascend.sh migrate"*)
       if [[ -n "$THEN" ]]; then DESC="Move from Firedancer to the Hexis Agave client ${NEW_AGAVE}: installs it behind Firedancer, then stops Firedancer and starts it"
       else DESC="Move from ${SOURCE_LABEL} onto the Hexis Agave client ${NEW_AGAVE}. Restarts the validator at a safe window"; fi ;;
     *"reawaken.sh stage"*)
       if [[ "$ROUTED" == "fireyuca" ]]; then DESC="Move to FireYuca, step 1 of 2: put ${NEW_YUCA_FD:-the newest release} on the host. Nothing is stopped or started"
+      elif [[ "$ROUTED" == "firebam" && "$CMD" == *" --fd-build "* ]]; then DESC="Move to FireBAM, step 1 of 2: build ${NEW_FIREBAM} on the host from Jito's source and stage it. No validator is stopped or started"
+      elif [[ "$ROUTED" == "firebam" ]]; then DESC="Move to FireBAM, step 1 of 2: put your build on the host. Nothing is stopped or started"
       elif [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 1 of 2: put your build on the host. Nothing is stopped or started"
       else DESC="Move to Firedancer, step 1 of 2: put ${NEW_FD} on the host. Nothing is stopped or started"; fi ;;
     *"reawaken.sh cutover"*)
       if [[ "$STATE" == "firedancer" ]]; then DESC="Finish the move to Firedancer: it is running, the last steps are still to do"
-      elif [[ "$ROUTED" == "fireyuca" ]]; then DESC="Move to FireYuca, step 2 of 2: stop ${SOURCE_LABEL} and start $(fact fd_release)"
-      elif [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(fact fd_release)"
-      else DESC="Move to Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(fact fd_release)"; fi ;;
+      elif [[ "$ROUTED" == "fireyuca" ]]; then DESC="Move to FireYuca, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"
+      elif [[ "$ROUTED" == "firebam" ]]; then DESC="Move to FireBAM, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"
+      elif [[ "$ROUTED" == "vanilla" ]]; then DESC="Move to vanilla Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"
+      else DESC="Move to Firedancer, step 2 of 2: stop ${SOURCE_LABEL} and start $(tag_fact fd_release)"; fi ;;
     *"reawaken.sh upgrade"*)
       case "$ROUTED" in
         vanilla)    DESC="Switch from ${FD_SHORT} to vanilla Firedancer, from a build of yours. Restarts Firedancer" ;;
+        firebam)
+          if [[ "$CMD" == *" --fd-build "* ]]; then DESC="Switch from ${FD_SHORT} to FireBAM ${NEW_FIREBAM}, built on the host from Jito's source. Restarts Firedancer"
+          else DESC="Switch from ${FD_SHORT} to FireBAM, from a build of yours. Restarts Firedancer"; fi ;;
         firedancer) DESC="Switch from ${FD_SHORT} to the Hexis Concorde, ${NEW_FD}. Restarts Firedancer" ;;
         fireyuca)   DESC="Switch from ${FD_SHORT} to FireYuca, ${NEW_YUCA_FD:-the newest release}. Restarts Firedancer" ;;
         *)
-          if $FD_IS_YUCA; then DESC="Upgrade FireYuca, $(fact fd_release) -> ${NEW_YUCA_FD}. Restarts it"
-          elif $FD_IS_VANILLA; then DESC="Upgrade vanilla Firedancer, $(fact fd_release) -> a newer build of yours. Restarts it"
-          else DESC="Upgrade Firedancer, $(fact fd_release) -> ${NEW_FD}. Restarts it"; fi ;;
+          if $FD_IS_YUCA; then DESC="Upgrade FireYuca, $(tag_fact fd_release) -> ${NEW_YUCA_FD}. Restarts it"
+          elif $FD_IS_BAM && [[ "$CMD" == *" --fd-build "* ]]; then DESC="Upgrade FireBAM, $(tag_fact fd_release) -> ${NEW_FIREBAM}, built on the host from Jito's source. Restarts it"
+          elif $FD_IS_BAM; then DESC="Upgrade FireBAM, $(tag_fact fd_release) -> a newer build of yours. Restarts it"
+          elif $FD_IS_VANILLA; then DESC="Upgrade vanilla Firedancer, $(tag_fact fd_release) -> a newer build of yours. Restarts it"
+          else DESC="Upgrade Firedancer, $(tag_fact fd_release) -> ${NEW_FD}. Restarts it"; fi ;;
       esac ;;
     *"reawaken.sh rollback"*) DESC="Go back from Firedancer to ${SOURCE_LABEL}" ;;
     *"arise.sh"*)
@@ -1270,7 +1397,7 @@ print_moves() {
     # What the move does, then the command for it: this script with the goal.
     # What that hands over to is shown only when asked for with --print.
     printf '    %-11s %s\n' "$g" "$DESC"
-    printf '    %-11s   %s %s %s\n' "" "$0" "$g" "$SYSTEM_ARGS"
+    printf '    %-11s   %s %s %s\n' "" "$SELF" "$g" "$SYSTEM_ARGS"
     $PRINT_ONLY && printf '    %-11s   runs: %s\n' "" "$(show_cmd)"
     [[ -n "$THEN" ]] && $PRINT_ONLY && printf '    %-11s   then: %s\n' "" "$THEN"
     [[ -n "$NOTE" ]] && $PRINT_ONLY && printf '    %-11s   (%s)\n' "" "$NOTE"
@@ -1380,11 +1507,20 @@ if [[ -z "$CMD" ]]; then
   fi
 fi
 
-if need fd-binary && ! pass_has --fd-binary && ! $PRINT_ONLY && hexis_can_prompt; then
-  echo "  Vanilla Firedancer is published as source only, so this takes a binary you built"
-  echo "  for this host's CPU (git checkout <tag>; ./deps.sh; make -j)."
+FD_BINARY_WHAT="the vanilla Firedancer binary you built"
+if [[ "$CMD" == *" --bam"* ]] || { $FD_IS_BAM && [[ "$CMD" != *" --vanilla"* ]]; }; then
+  FD_BINARY_WHAT="the FireBAM binary you built"
 fi
-need fd-binary && ask_file --fd-binary "the vanilla Firedancer binary you built"
+if need fd-binary && ! pass_has --fd-binary && ! $PRINT_ONLY && hexis_can_prompt; then
+  if [[ "$FD_BINARY_WHAT" == *FireBAM* ]]; then
+    echo "  FireBAM is published as source only, so this takes a binary you built for this host's CPU"
+    echo "  from ${FD_BAM_REPO} (git checkout <tag>; ./deps.sh; make -j firedancer)."
+  else
+    echo "  Vanilla Firedancer is published as source only, so this takes a binary you built"
+    echo "  for this host's CPU (git checkout <tag>; ./deps.sh; make -j)."
+  fi
+fi
+need fd-binary && ask_file --fd-binary "$FD_BINARY_WHAT"
 if need identity && ! pass_has --identity && ! $PRINT_ONLY && hexis_can_prompt; then
   echo "  arise.sh checks the identity on the host against yours before it changes anything."
 fi
@@ -1470,6 +1606,13 @@ if [[ "$CMD" == *"arise.sh"* ]]; then
   else
     log_warn "arise.sh sets ${SOL_HOST} up again from the flags it recorded there${ARISE_RECORDED_ON:+ (${ARISE_RECORDED_ON})}: it rewrites"
     log_warn "validator.sh, and not recorded, so to be added after '--' if you used them, are credentials, --metrics-config and files on this machine."
+    log_warn "The validator user can edit that record, and arise.sh does root work from it: read the command before you answer."
+    if ! hexis_can_prompt; then
+      echo "  ${CMD}"
+      log_error "Flags read back from the host are only run with you there to check them: run this at a terminal,"
+      log_error "or run the command above yourself once you have read it."
+      exit 1
+    fi
   fi
   if [[ "$STATE" == "firedancer" ]]; then
     log_warn "Firedancer keeps running while the client is installed; reawaken.sh then asks before it stops it."
@@ -1500,16 +1643,15 @@ fi
 
 log_info "Running: ${CMD}"
 echo ""
-cd "$ROOT"
 # Run, not exec: what comes after a step is said, or offered, from here
 STAGED_NOW=false
 [[ "$CMD" == *"reawaken.sh stage"* ]] && STAGED_NOW=true
 rc=0
-eval "${CMD}" || rc=$?
+run_cmd "${CMD}" || rc=$?
 echo ""
 if [[ $rc -ne 0 ]]; then
   log_error "'${GOAL}' did not finish (exit ${rc}). Nothing further was done from here."
-  log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+  log_error "See what state the host is in:  ${SELF} ${SYSTEM_ARGS}"
   exit "$rc"
 fi
 
@@ -1525,18 +1667,18 @@ if $STAGED_NOW && ! pass_has --dry-run; then
       log_info "Running: ${NEXT}"
       echo ""
       rc=0
-      eval "${NEXT}" || rc=$?
+      run_cmd "${NEXT}" || rc=$?
       echo ""
       if [[ $rc -ne 0 ]]; then
         log_error "The cutover did not finish (exit ${rc})."
-        log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+        log_error "See what state the host is in:  ${SELF} ${SYSTEM_ARGS}"
         exit "$rc"
       fi
-      log_info "Done. See how the host is doing:  $0 ${SYSTEM_ARGS}"
+      log_info "Done. See how the host is doing:  ${SELF} ${SYSTEM_ARGS}"
       exit 0
     fi
   fi
-  log_info "When you are ready:  $0 ${GOAL} ${SYSTEM_ARGS}"
+  log_info "When you are ready:  ${SELF} ${GOAL} ${SYSTEM_ARGS}"
   exit 0
 fi
 
@@ -1547,13 +1689,13 @@ if [[ -n "$THEN" ]]; then
   log_info "Next: ${THEN}"
   echo ""
   rc=0
-  eval "${THEN}" || rc=$?
+  run_cmd "${THEN}" || rc=$?
   echo ""
   if [[ $rc -ne 0 ]]; then
     log_error "'${GOAL}' is half done (exit ${rc}): the first step worked, this one did not finish."
-    log_error "See what state the host is in:  $0 ${SYSTEM_ARGS}"
+    log_error "See what state the host is in:  ${SELF} ${SYSTEM_ARGS}"
     exit "$rc"
   fi
 fi
 
-log_info "Done. See how the host is doing:  $0 ${SYSTEM_ARGS}"
+log_info "Done. See how the host is doing:  ${SELF} ${SYSTEM_ARGS}"

@@ -11,6 +11,9 @@ client, a public release), has its own page: [yuca.md](yuca.md). The other two:
   It needs nothing from Hexis, and runs on any cluster. The project publishes source only, so
   you build the binary yourself: see [Vanilla Firedancer](#vanilla-firedancer).
 
+A fourth, **FireBAM**, is Jito's Firedancer with BAM. It is set up the way vanilla Firedancer
+is, from a binary you build: see [FireBAM](#firebam).
+
 **The validator user is as good as root on a Firedancer host.** Firedancer starts as root,
 and `firedancer.service` runs the binary and the config in `/home/sol/firedancer`, which
 the validator user owns. Anyone who can log in as `sol` can replace either and has root at
@@ -100,6 +103,54 @@ The config written is the same one the Concorde gets, minus its arb tables. It w
 key by key against the project's `v26.11.1`, and `stage` checks it with the binary's own
 `firedancer mem` before installing it. A vanilla build has not been run through these
 scripts on a real host: stage it and read the plan on a testnet or spare machine first.
+
+## FireBAM
+
+[FireBAM](https://github.com/jito-foundation/firebam) is Jito's fork of Firedancer with a BAM tile: [BAM](https://bam.dev/validators/#firebam) orders the block, and the Block Engine settings stay beside it. Like vanilla Firedancer it is published as source only, so the scripts build it on the server.
+
+```bash
+# A new server, or a server that runs Jito: builds the newest release on it and stages it.
+# The same goal again cuts over.
+./system.sh firebam --host <ip> --ssh-key ~/.ssh/<key>
+
+# A tag of your choosing
+./system.sh firebam --host <ip> --ssh-key ~/.ssh/<key> --tag v26.11.4
+
+# Later: the newest release, built and restarted onto at a window with no leader slot
+./system.sh upgrade --host <ip> --ssh-key ~/.ssh/<key>
+
+# A binary you built yourself, instead of a build on the server
+./system.sh firebam --host <ip> --ssh-key ~/.ssh/<key> -- --fd-binary ./firedancer
+```
+
+**The build on the server** (`reawaken.sh --fd-build <tag>`, which is what the goal runs):
+
+- The tag is the one `--tag` names. Without one, on mainnet it is the newest release whose notes Jito wrote as "mainnet ready": Jito publishes testnet releases as ordinary releases and says in the notes which cluster each is for, so the newest is often not for mainnet. On another cluster it is the newest release that is not a prerelease. When no release fits, nothing is built and you are asked for a tag or a binary. A tag you name is built as it is: read its notes first.
+- The repository is cloned with its submodules into `/home/sol/firedancer/src/firebam` and built there by the validator user, as Jito's [setup guide](https://jito-foundation.gitbook.io/mev/jito-solana/firebam-setup-guide) has it: the tag checked out, `./deps.sh check`, `make firedancer`. A tree last built at another commit is built from clean.
+- Root is used for one thing, and only when it is missing: installing `build-essential` and `git`. `deps.sh` asks for nothing else at these tags.
+- It runs at low priority on half the host's cores (`-- --fd-build-jobs <n>` sets the number) and takes some tens of minutes. **When a validator is running on the host it says so and asks first**: on a host that is voting, a build can cost vote credits and slots, so build on the standby and move the identity afterwards.
+- The binary is staged as `releases/<tag>+firebam`, and the repository, tag and commit it was built from are written beside it in `SOURCE`. From there it goes through the same checks as any other binary: it is run on the host, and the config is checked with its own `firedancer mem`, before anything is put in place.
+- A build that fails leaves the host as it was; the compiler output is in `src/firebam/.arise-build.log`.
+- Nothing verifies the source beyond the tag name: what Jito publishes under that tag is what is built, and it runs as root. That is the same trust the Jito and Agave builds on the server already take.
+
+Vanilla Firedancer is built the same way when a tag is named: `./system.sh vanilla --host <ip> --ssh-key ~/.ssh/<key> --tag v26.11.4`.
+
+**What the scripts set up:**
+
+- **The config is vanilla Firedancer's with a `[tiles.bam]` table added**, beside the `[tiles.bundle]` table that carries the Block Engine URL, Jito's tip programs and your tip commission over from `validator.sh`. FireBAM is not set up without the Block Engine: a plain Agave host has to be given `--block-engine-url` and `--commission-bps`.
+- **The BAM node** is the one you name with `-- --bam-url <url>`; else the one already in the Firedancer config; else the node a Jito BAM `validator.sh` names; else Jito's address for the cluster (`http://mainnet.bam.jito.wtf:50055`, `http://testnet.bam.jito.wtf:50055`), which routes to the nearest node. On a new server it is the node of the Jito region. FireBAM reaches the node on port 50055, so a URL with no port is given that one.
+- **Nothing is opened in the firewall.** BAM is outbound TCP to the node on ports 50055 and 50056.
+- **No arb**, no signer, no Control port, nothing fetched from Hexis, metrics on `127.0.0.1`, any cluster BAM runs on: everything said about vanilla Firedancer above holds.
+- **A host staged this way is recognised afterwards** by the `[tiles.bam]` table in its config. `./system.sh vanilla` or `./system.sh firedancer` moves it to another Firedancer in one restart, and `./system.sh firebam` moves a vanilla, FireYuca or Concorde host to FireBAM the same way.
+
+Once the host has caught up:
+
+```bash
+sudo /home/sol/firedancer/firedancer get-bam --config /home/sol/firedancer/config.toml
+curl -s http://127.0.0.1:7999/metrics | grep -E '^bam_is_(enabled|healthy|stream_live)'
+```
+
+All three metrics read 1 when it is connected. BAM connects only to a validator with leader slots coming up, so a host still on its unstaked identity stays unconnected until the staked identity is moved onto it. The BAM table is read at startup: change the node by staging again, or at run time with `firedancer set-bam`.
 
 ## A new server (Hexis Concorde)
 

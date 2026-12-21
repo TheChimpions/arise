@@ -108,6 +108,8 @@ AGAVE_DEFAULT_REPO="https://github.com/anza-xyz/agave.git"
 BUILD_FORCED=false           # --build-client: build from source even with --hexis
 FD_TAG=""                    # Firedancer release tag (private repo, fetched locally with gh)
 FD_BINARY=""                 # pre-downloaded Firedancer binary (instead of --fd-tag)
+FD_BUILD_TAG=""              # --fd-build: FireBAM or vanilla Firedancer, built on the server at this tag
+FD_BAM=false                # --client firedancer with --bam: FireBAM (jito-foundation/firebam)
 FD_VANILLA=false            # --fd-vanilla: vanilla Firedancer, not the Hexis Concorde
 FD_CONCORDE_TABLES=""        # local copy of the Concorde config tables (instead of fetching them)
 # Run against a host that already has a validator, a different --client is a
@@ -270,6 +272,9 @@ Validator client:
   --fd-tag <tag>                Firedancer release to stage, fetched with the local
                                 gh CLI from the private ${HEXIS_REPO}
   --fd-binary <path>            Pre-downloaded Firedancer binary (instead of --fd-tag)
+  --fd-build <tag>              With --bam or --fd-vanilla: build that tag of the
+                                source on the server instead of passing a binary
+                                you built (e.g. v26.11.4)
   --fd-vanilla                 Vanilla Firedancer (firedancer-io/firedancer) instead
                                 of the Hexis Concorde. It is published as source only:
                                 build it for the server's CPU and pass --fd-binary.
@@ -320,10 +325,13 @@ Optional:
                                 Mainnet: amsterdam, dublin, frankfurt, london,
                                          new-york, salt-lake-city, singapore, tokyo
                                 Testnet: dallas, new-york
-  --bam                         Connect to Jito BAM (--client jito only): adds
+  --bam                         Connect to Jito BAM. With --client jito it adds
                                 --bam-url to validator.sh, with the BAM node of the
                                 Jito region, or Jito's nearest-node address when
                                 there is no region. The Block Engine flags stay.
+                                With --client firedancer it is FireBAM, Jito's
+                                Firedancer with BAM: published as source only, so
+                                build it for the server's CPU and pass --fd-binary
   --bam-url <url>               The same, with this BAM node instead
                                 (e.g. http://fra.mainnet.bam.jito.wtf)
   --ledger-disk <device>        Block device for ledger (e.g., /dev/nvme0n1)
@@ -463,6 +471,7 @@ while [[ $# -gt 0 ]]; do
     --client)         need_arg "$@"; CLIENT="$2";         shift 2 ;;
     --fd-tag)         need_arg "$@"; FD_TAG="$2";         shift 2 ;;
     --fd-binary)      need_arg "$@"; FD_BINARY="$2";      shift 2 ;;
+    --fd-build)       need_arg "$@"; FD_BUILD_TAG="$2";   shift 2 ;;
     --fd-vanilla)    FD_VANILLA=true;                   shift ;;
     --concorde-tables) need_arg "$@"; FD_CONCORDE_TABLES="$2"; shift 2 ;;
     --client-version|--jito-version) need_arg "$@"; CLIENT_VERSION="$2"; shift 2 ;;
@@ -598,17 +607,32 @@ if [[ "$CLIENT" == "firedancer" ]]; then
     [[ -n "$FD_CONCORDE_TABLES" || -n "$HEXIS_SIGNER" ]] && die "--concorde-tables and --hexis-signer belong to the Hexis Concorde, not to FireYuca"
     $ENABLE_HEXIS && die "--hexis does not go with --yuca: FireYuca has no Hexis arb"
   fi
-  if $FD_YUCA; then
+  # FireBAM: --client firedancer with --bam. Jito's Firedancer, built by you
+  if $ENABLE_BAM; then
+    FD_BAM=true
+    $FD_YUCA && die "--bam does not go with --yuca: the Yuca client and BAM do not run together"
+    $FD_VANILLA && die "--bam does not go with --fd-vanilla: FireBAM is a build of its own (${FD_BAM_REPO})"
+    [[ -n "$FD_TAG" ]] && die "--fd-tag names a Hexis release. FireBAM has no prebuilt releases: --fd-build <tag> builds ${FD_BAM_REPO} on the server, or build it yourself and pass --fd-binary <path>"
+    [[ -n "$FD_BINARY" || -n "$FD_BUILD_TAG" ]] || die "--client firedancer --bam is FireBAM, which is published as source only: --fd-build <tag> builds ${FD_BAM_REPO} on the server, or build it yourself and pass --fd-binary <path>"
+    [[ -n "$FD_CONCORDE_TABLES" || -n "$HEXIS_SIGNER" ]] && die "--concorde-tables and --hexis-signer belong to the Hexis Concorde, not to FireBAM"
+    $ENABLE_HEXIS && die "--hexis does not go with --bam on Firedancer: FireBAM has no Hexis arb"
+  fi
+  if $FD_YUCA || $FD_BAM; then
     :
   elif $FD_VANILLA; then
     [[ -n "$FD_TAG" ]] && die "--fd-tag names a Hexis release. Vanilla Firedancer has no prebuilt releases: build it and pass --fd-binary <path>"
-    [[ -n "$FD_BINARY" ]] || die "--fd-vanilla needs --fd-binary <path>: vanilla Firedancer is published as source only, so build it for the server's CPU first"
+    [[ -n "$FD_BINARY" || -n "$FD_BUILD_TAG" ]] || die "--fd-vanilla needs --fd-build <tag>, which builds it on the server, or --fd-binary <path>: vanilla Firedancer is published as source only"
     [[ -n "$FD_CONCORDE_TABLES" || -n "$HEXIS_SIGNER" ]] && die "--concorde-tables and --hexis-signer belong to the Hexis Concorde, not to --fd-vanilla"
   else
     [[ "$NETWORK" == "mainnet" ]] || die "--client firedancer requires --network mainnet (the Hexis Concorde build is mainnet-only; vanilla Firedancer is not: --fd-vanilla --fd-binary <path>)"
   fi
   [[ -x "$REAWAKEN" ]] || die "Missing $REAWAKEN — run this from a checkout"
   [[ -n "$FD_TAG" && -n "$FD_BINARY" ]] && die "Pass either --fd-tag or --fd-binary, not both"
+  if [[ -n "$FD_BUILD_TAG" ]]; then
+    $FD_BAM || $FD_VANILLA || die "--fd-build builds FireBAM (--bam) or vanilla Firedancer (--fd-vanilla) from source: the Concorde and FireYuca are released as binaries"
+    [[ -n "$FD_BINARY" ]] && die "Pass either --fd-build or --fd-binary, not both"
+    [[ "$FD_BUILD_TAG" =~ $RE_FD_SOURCE_TAG ]] || die "--fd-build takes a tag of the source repository, e.g. v26.11.4: $FD_BUILD_TAG"
+  fi
   if [[ -n "$FD_TAG" ]]; then
     [[ "$FD_TAG" =~ $RE_RELEASE_TAG ]] || die "--fd-tag is not a valid tag: $FD_TAG"
   fi
@@ -625,8 +649,8 @@ if [[ "$CLIENT" == "firedancer" ]]; then
     # The Agave XDP flags and capabilities do not apply; Firedancer drives the NIC itself
     ENABLE_XDP=false
   fi
-elif [[ -n "$FD_TAG" || -n "$FD_BINARY" || -n "$FD_CONCORDE_TABLES" ]] || $FD_VANILLA; then
-  die "--fd-tag, --fd-binary, --fd-vanilla and --concorde-tables only go with --client firedancer"
+elif [[ -n "$FD_TAG" || -n "$FD_BINARY" || -n "$FD_BUILD_TAG" || -n "$FD_CONCORDE_TABLES" ]] || $FD_VANILLA; then
+  die "--fd-tag, --fd-binary, --fd-build, --fd-vanilla and --concorde-tables only go with --client firedancer"
 fi
 
 if [[ -n "$ROOT_USER" ]]; then
@@ -645,11 +669,10 @@ if [[ -n "$SNAPSHOT_MIRROR" ]]; then
   [[ "$SNAPSHOT_MIRROR" =~ ^https://[A-Za-z0-9._/-]+(,https://[A-Za-z0-9._/-]+)*$ ]] || die "--snapshot-mirror must be https:// URLs separated by commas: $SNAPSHOT_MIRROR"
 fi
 if $ENABLE_BAM; then
-  # Only the Jito client has --bam-url. The Hexis Concorde has no BAM at all.
+  # The Jito client takes --bam-url; with --client firedancer it is FireBAM
   case "$CLIENT" in
-    jito) ;;
-    firedancer) die "--bam needs --client jito: Firedancer has no BAM" ;;
-    *) die "--bam needs --client jito: ${CLIENT} has no --bam-url" ;;
+    jito|firedancer) ;;
+    *) die "--bam needs --client jito or firedancer: ${CLIENT} has no BAM" ;;
   esac
   if [[ -n "$BAM_URL" ]]; then
     [[ "$BAM_URL" =~ $RE_BAM_URL ]]   || die "--bam-url must be http(s)://<host>[:port]: $BAM_URL"
@@ -964,15 +987,22 @@ else
   echo "User $SOL_USER already exists"
 fi
 
+# The key is added as the user, not as root: the home is that user's, and root
+# writing or changing an owner there would follow a link the user put in its
+# place, to any file on the system.
 SOL_HOME=$(getent passwd "$SOL_USER" | cut -d: -f6)
-install -d -m 700 -o "$SOL_USER" -g "$SOL_USER" "$SOL_HOME/.ssh"
-touch "$SOL_HOME/.ssh/authorized_keys"
-if ! grep -qF "$SSH_PUBKEY" "$SOL_HOME/.ssh/authorized_keys"; then
-  echo "$SSH_PUBKEY" >> "$SOL_HOME/.ssh/authorized_keys"
-  echo "Added SSH public key for $SOL_USER"
-fi
-chmod 600 "$SOL_HOME/.ssh/authorized_keys"
-chown "$SOL_USER:$SOL_USER" "$SOL_HOME/.ssh/authorized_keys"
+runuser -u "$SOL_USER" -- env HOME="$SOL_HOME" SSH_PUBKEY="$SSH_PUBKEY" sh -c '
+  set -e
+  umask 077
+  mkdir -p "$HOME/.ssh"
+  chmod 700 "$HOME/.ssh"
+  touch "$HOME/.ssh/authorized_keys"
+  if ! grep -qF "$SSH_PUBKEY" "$HOME/.ssh/authorized_keys"; then
+    printf "%s\n" "$SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
+    echo "Added SSH public key for $(id -un)"
+  fi
+  chmod 600 "$HOME/.ssh/authorized_keys"
+'
 
 # The account that runs the validator must not be able to become root.
 # Older versions of this script gave sol sudo and docker access — revoke both.
@@ -988,7 +1018,15 @@ for grp in sudo admin docker lxd; do
 done
 # sol logs in by SSH key only; it has no use for a password.
 passwd -l "$SOL_USER" >/dev/null
-echo "Service user $SOL_USER ready (no sudo, password locked)"
+# What was removed above is where older versions of this script put it. A rule
+# somewhere else (the main sudoers file, a cloud image's drop-in) is not
+# removed here, and is not passed over in silence either.
+if sudo -l -U "$SOL_USER" 2>/dev/null | grep -q 'may run the following'; then
+  echo "ARISE-WARN: $SOL_USER, the user the validator runs as, can still run commands through sudo ('sudo -l -U $SOL_USER' lists them). This script did not put that rule there and has not removed it: take it out of /etc/sudoers or /etc/sudoers.d."
+  echo "Service user $SOL_USER ready (password locked; a sudo rule remains, see the warning)"
+else
+  echo "Service user $SOL_USER ready (no sudo, password locked)"
+fi
 SCRIPT
 } | root_script
 
@@ -1585,8 +1623,13 @@ for dev in /dev/nvme*n1; do
   if findmnt -n -S "$dev" >/dev/null 2>&1; then continue; fi
   if grep -q "^$dev " /proc/swaps; then continue; fi
   # Any on-disk signature at all means the drive is not blank
-  if [ -n "$(wipefs -n "$dev" 2>/dev/null)" ]; then continue; fi
-  if [ -n "$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)" ]; then continue; fi
+  # A drive that cannot be read is not called blank
+  sig=$(wipefs -n "$dev" 2>/dev/null) || continue
+  if [ -n "$sig" ]; then continue; fi
+  # blkid exits 2 when it finds nothing; anything else is a signature or a failure
+  blkid_rc=0
+  blkid -p -o value -s TYPE "$dev" >/dev/null 2>&1 || blkid_rc=$?
+  if [ "$blkid_rc" -ne 2 ]; then continue; fi
 
   size_bytes=$(blockdev --getsize64 "$dev")
   echo "DISK|$dev|$size_bytes"
@@ -2110,8 +2153,14 @@ if $DRY_RUN; then
   echo "[DRY RUN] copy $IDENTITY_FILE -> $SOL_HOST:${SOL_HOME}/staked_identity.json (mode 600, checksum verified)"
 else
   LOCAL_SUM=$(sha256_local "$IDENTITY_FILE")
-  if remote "test -f ${SOL_HOME}/staked_identity.json"; then
+  # Asked so that a connection that fails is not read as "no file there": an
+  # identity already on the server is never replaced.
+  HAS_STAKED=0
+  remote "test -e ${SOL_HOME}/staked_identity.json" || HAS_STAKED=$?
+  if [[ $HAS_STAKED -eq 0 ]]; then
     log_info "staked_identity.json already exists on server — not overwriting"
+  elif [[ $HAS_STAKED -ne 1 ]]; then
+    die "Could not tell whether ${SOL_HOME}/staked_identity.json exists on ${SOL_HOST} — nothing was copied. Run this again."
   else
     # Streamed over SSH and created mode 600 — never readable by anyone else
     sol_write_file "${SOL_HOME}/staked_identity.json" 600 < "$IDENTITY_FILE"
@@ -2735,7 +2784,7 @@ if $KEEP_RUNNING_SETUP; then
   log_info "validator.sh left as it is: it belongs to the ${HOST_LABEL} validator that is running,"
   log_info "and Firedancer is staged from it"
 else
-  printf '%s' "$VALIDATOR_SCRIPT" | sol_put "${SOL_HOME}/validator.sh" 755
+  printf '%s' "$VALIDATOR_SCRIPT" | sol_put "${SOL_HOME}/validator.sh" 700
   $DRY_RUN || log_info "validator.sh created"
 fi
 
@@ -3239,7 +3288,9 @@ if [[ "$NETWORK" == "mainnet" && "$CLIENT" != "firedancer" ]] && $SNAPSHOT_PREFE
   PREFETCH_MIRROR="${SNAPSHOT_MIRROR:-$FD_SNAPSHOT_MIRROR}"
   log_info "Step 16: Fetching the first snapshot from ${PREFETCH_MIRROR//,/, then }"
   PREFETCH_KNOWN=$(printf '"%s", ' "${KNOWN_VALIDATORS[@]}")
-  root_script <<SCRIPT
+  # As the validator user: the download lands in that user's directories, and
+  # root has no business writing or changing an owner in there.
+  sol_script <<SCRIPT
 if systemctl is-active --quiet sol 2>/dev/null; then
   echo "The validator is running — no snapshot is fetched under it"
   exit 0
@@ -3293,14 +3344,18 @@ if $IS_FIREDANCER; then
   REAWAKEN_ARGS=(--host "$SSH_HOST" --ssh-key "$SSH_KEY" --admin-user "$ADMIN_USER")
   STAGE_ARGS=("${REAWAKEN_ARGS[@]}")
   # What the operator is told to run next is always system.sh, by goal
-  if $FD_YUCA; then FD_GOAL="fireyuca"; elif $FD_VANILLA; then FD_GOAL="vanilla"; else FD_GOAL="firedancer"; fi
+  if $FD_YUCA; then FD_GOAL="fireyuca"; elif $FD_BAM; then FD_GOAL="firebam"; elif $FD_VANILLA; then FD_GOAL="vanilla"; else FD_GOAL="firedancer"; fi
   [[ -n "$FD_TAG" ]]    && STAGE_ARGS+=(--fd-tag "$FD_TAG")
   [[ -n "$FD_BINARY" ]] && STAGE_ARGS+=(--fd-binary "$FD_BINARY")
+  [[ -n "$FD_BUILD_TAG" ]] && STAGE_ARGS+=(--fd-build "$FD_BUILD_TAG")
   [[ -n "$FD_CONCORDE_TABLES" ]] && STAGE_ARGS+=(--concorde-tables "$FD_CONCORDE_TABLES")
   if $FD_YUCA; then
     # No arb, so no signer: the client's builders instead
     STAGE_ARGS+=(--yuca --yuca-builders "$YUCA_BUILDERS")
     [[ -n "$YUCA_BUNDLE_STREAMS" ]] && STAGE_ARGS+=(--yuca-bundle-streams "$YUCA_BUNDLE_STREAMS")
+  elif $FD_BAM; then
+    # No arb, so no signer. The node is the one worked out above, for the region
+    STAGE_ARGS+=(--bam --bam-url "$BAM_URL")
   elif $FD_VANILLA; then
     # No arb, so no signer. On testnet nothing here names Jito's tip programs
     # for reawaken.sh to guess at: validator.sh carries them.

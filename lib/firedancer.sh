@@ -23,6 +23,127 @@ FD_DOCS_BRANCH="concorde-firedancer"
 # table, and recognised by that table.
 FD_CONCORDE_LABEL="Firedancer with the Hexis Concorde"
 FD_VANILLA_LABEL="vanilla Firedancer"
+# FireBAM: Jito's Firedancer with a BAM tile (jito-foundation/firebam). Like
+# vanilla Firedancer it is published as source only, and its config is vanilla's
+# with a [tiles.bam] table beside the Block Engine's [tiles.bundle].
+FD_BAM_LABEL="FireBAM (Firedancer with Jito BAM)"
+FD_BAM_REPO="jito-foundation/firebam"
+FD_VANILLA_REPO="firedancer-io/firedancer"
+# A tag of one of the two source repositories, built on the host with
+# --fd-build: v26.11.4. The releases built elsewhere carry a '+' (+concorde.N,
+# +fireyuca.N), which this never matches.
+RE_FD_SOURCE_TAG='^v[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.]+)?$'
+# Firedancer's makefile refuses this GCC (gcc.gnu.org bug 123002) and says to
+# build with clang instead. Ubuntu 26.04 ships it.
+FD_BROKEN_GCC="15.2.0"
+# Where the source is kept and built on the host, under the Firedancer directory
+FD_SRC_NAME="src"
+
+# fd_render_build <owner/repo> <tag> <source dir> <Firedancer dir> <jobs, or empty for half the cores> [gcc|clang]
+# The script that builds the tag on the host, as the validator user: no root,
+# nothing fetched but the repository and its submodules. It leaves the binary
+# at <Firedancer dir>/firedancer.incoming with a note of what it was built from.
+fd_render_build() {
+  local repo="$1" tag="$2" src="$3" dir="$4" jobs="${5:-}" cc="${6:-gcc}"
+  cat <<EOF
+mkdir -p "$(dirname "$src")"
+if [ ! -d "${src}/.git" ]; then
+  git clone --recurse-submodules "https://github.com/${repo}.git" "${src}"
+fi
+cd "${src}"
+if [ "\$(git config --get remote.origin.url)" != "https://github.com/${repo}.git" ]; then
+  echo "ERROR: ${src} is not a clone of https://github.com/${repo}.git — move it away and run this again" >&2
+  exit 1
+fi
+git fetch --force --tags origin
+rev=\$(git rev-parse --verify --quiet "refs/tags/${tag}^{commit}") || { echo "ERROR: ${tag} is not a tag of ${repo}" >&2; exit 1; }
+git checkout --force --detach "\$rev"
+git submodule update --init --recursive --force
+# A tree last built at another commit is built from clean
+if [ "\$(cat .arise-built 2>/dev/null)" != "\$rev" ]; then rm -rf build .arise-built; fi
+# Checks the packages the build needs. It installs nothing here: it has no terminal to ask at and is not root
+./deps.sh check
+jobs="${jobs}"
+if [ -z "\$jobs" ]; then jobs=\$(( \$(nproc) / 2 )); [ "\$jobs" -ge 2 ] || jobs=2; fi
+echo "Building ${repo} ${tag} (\$rev) with ${cc}, on \$jobs of \$(nproc) cores, at low priority. This takes a while."
+nice -n 10 make -j "\$jobs" CC=${cc} firedancer > .arise-build.log 2>&1 &
+pid=\$!
+while kill -0 "\$pid" 2>/dev/null; do
+  sleep 30
+  kill -0 "\$pid" 2>/dev/null && echo "  building: \$(wc -l < .arise-build.log) lines of compiler output so far"
+done
+if ! wait "\$pid"; then
+  echo "ERROR: the build failed. The end of ${src}/.arise-build.log:" >&2
+  tail -n 40 .arise-build.log >&2
+  exit 1
+fi
+# The makefile publishes the binary as build/firedancer; older tags leave it
+# only under the compiler's own directory (build/native/<cc>[/<version>]/bin).
+bin=build/firedancer
+[ -x "\$bin" ] || bin=\$(find build/native/${cc} -path '*/bin/firedancer' -type f 2>/dev/null | head -1)
+if [ -z "\$bin" ] || [ ! -x "\$bin" ]; then
+  echo "ERROR: the build finished but left no firedancer binary under ${src}/build" >&2
+  exit 1
+fi
+echo "\$rev" > .arise-built
+install -m 755 "\$bin" "${dir}/firedancer.incoming"
+printf 'repository=https://github.com/%s\ntag=%s\ncommit=%s\ncompiler=%s\nbuilt=%s\n' "${repo}" "${tag}" "\$rev" "\$(${cc} --version | head -1)" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${dir}/firedancer.incoming.source"
+echo "built: \$rev"
+EOF
+}
+# FireBAM reaches a BAM node on this port (and the one after it), where the
+# Jito client's --bam-url names the same host with no port.
+FD_BAM_PORT=50055
+RE_FD_BAM_URL='^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$'
+
+# fd_bam_url <url> — the BAM node as FireBAM's config takes it: with a port.
+# A URL with none, as the Jito client is given, gets FireBAM's.
+fd_bam_url() {
+  [[ "$1" =~ $RE_FD_BAM_URL ]] || return 1
+  if [[ "$1" =~ :[0-9]{1,5}$ ]]; then printf '%s' "$1"; else printf '%s:%s' "$1" "$FD_BAM_PORT"; fi
+}
+
+# fd_bam_default_url <genesis hash> — Jito's address for the cluster, which
+# routes to the nearest node. Nothing for a cluster BAM does not run on.
+fd_bam_default_url() {
+  case "$1" in
+    "$MAINNET_GENESIS_HASH") printf 'http://mainnet.bam.jito.wtf:%s' "$FD_BAM_PORT" ;;
+    "$TESTNET_GENESIS_HASH") printf 'http://testnet.bam.jito.wtf:%s' "$FD_BAM_PORT" ;;
+    *) return 1 ;;
+  esac
+}
+
+# fd_bam_pick_release <mainnet|other> — reads GitHub's release list (JSON, as
+# the API prints it) on stdin and names the newest release to build. Jito does
+# not mark its testnet releases as prereleases: it says in the notes which
+# cluster a release is for. So for mainnet only a release whose notes call it
+# mainnet ready is taken; elsewhere, the newest that is not a prerelease.
+fd_bam_pick_release() {
+  awk -v want="$1" '
+    /^    "tag_name":/   { tag = $0; sub(/.*"tag_name": *"/, "", tag); sub(/".*/, "", tag); skip = 0 }
+    /^    "(prerelease|draft)": *true/ { skip = 1 }
+    /^    "body":/ {
+      if (tag != "" && !skip) {
+        notes = tolower($0)
+        if (want != "mainnet" || (notes ~ /mainnet[- ]ready/ && notes !~ /not (suggested|recommended|intended) for mainnet/)) { print tag; exit }
+      }
+      tag = ""
+    }'
+}
+
+# fd_bam_latest_tag <mainnet|other> — the same, asked of GitHub without a login
+fd_bam_latest_tag() {
+  local tag
+  tag=$(curl --proto '=https' --tlsv1.2 -fsSL -m 20 -H 'Accept: application/vnd.github+json' \
+          "https://api.github.com/repos/${FD_BAM_REPO}/releases?per_page=30" 2>/dev/null | fd_bam_pick_release "$1") || true
+  [[ "$tag" =~ $RE_FD_SOURCE_TAG ]] || return 1
+  printf '%s' "$tag"
+}
+
+# fd_cfg_bam_url <Firedancer config text> — the url its [tiles.bam] names
+fd_cfg_bam_url() {
+  awk '/^[[:space:]]*\[/ { s = ($1 == "[tiles.bam]") } s && $1 == "url" { gsub(/"/, "", $3); print $3; exit }' <<<"$1"
+}
 FD_FLAVOR_LABEL="$FD_CONCORDE_LABEL"
 FD_MIN_GLIBC="2.38"
 
@@ -310,6 +431,7 @@ fd_toml_array() {
 #   FDC_BUNDLE_URL FDC_TIP_PAY FDC_TIP_DIST FDC_TIP_AUTH FDC_COMMISSION_BPS
 #   FDC_SHRED_DESTS FDC_METRICS_ADDR FDC_RPC FDC_VANILLA
 #   FDC_YUCA_BUILDERS FDC_YUCA_STREAMS (FireYuca: the client's table, from lib/yuca.sh)
+#   FDC_BAM_URL (FireBAM: the BAM node, with its port)
 # Top-level keys come first: Firedancer rejects one that sits below a table.
 fd_render_base_config() {
   local generator="$1"
@@ -392,6 +514,17 @@ EOF
     tip_payment_program_addr = "${FDC_TIP_PAY}"
     tip_distribution_authority = "${FDC_TIP_AUTH}"
     commission_bps = ${FDC_COMMISSION_BPS}
+EOF
+  fi
+
+  if [[ -n "${FDC_BAM_URL:-}" ]]; then
+    cat <<EOF
+
+# Jito BAM (FireBAM builds only). Outbound TCP to this node, ports ${FD_BAM_PORT}-$((FD_BAM_PORT + 1)); nothing
+# listens. It is read at startup: a change here needs a restart, or 'firedancer set-bam'.
+[tiles.bam]
+    enabled = true
+    url = "${FDC_BAM_URL}"
 EOF
   fi
 
@@ -581,7 +714,9 @@ pf_resolve() {
   local u n
   u=$(curl -sS --connect-timeout 5 -m 20 -A curl -o /dev/null -w '%{redirect_url}' "${PF_FROM}/snapshot.tar.bz2" 2>/dev/null || true)
   n=${u%%\?*}; n=${n##*/}
-  [ -n "$u" ] || return 1
+  # Where the mirror sends the download is the mirror's to say; that it is a
+  # web address and nothing else is checked here.
+  case "$u" in http://*|https://*) ;; *) return 1 ;; esac
   [ -z "$1" ] || [ "$n" = "$1" ] || return 1
   printf '%s' "$u"
 }
@@ -604,7 +739,7 @@ pf_worker() {
         fi
         born=$now
       fi
-      got=$(curl -fsS -A curl -m $((PF_DEADLINE_AT - now)) --speed-limit 1048576 --speed-time 30 \
+      got=$(curl -fsS --proto '=http,https' -A curl -m $((PF_DEADLINE_AT - now)) --speed-limit 1048576 --speed-time 30 \
               -r "${start}-$((start + len - 1))" -o - "$url" 2>/dev/null \
             | LC_ALL=C dd of="$PF_FILE" bs=1048576 seek=$((i * PF_CHUNK_MB)) conv=notrunc 2>&1 | awk '/bytes/ { print $1; exit }')
       [ "$got" = "$len" ] && break
@@ -684,7 +819,7 @@ pf_fetch() {
     echo "snapshot pre-download: ${m} no longer serves ${name} — skipped"
     return 1
   fi
-  PF_SIZE=$(curl -sS --connect-timeout 5 -m 20 -A curl -r 0-0 -o /dev/null -D - "$url" 2>/dev/null | tr -d '\r' | sed -nE 's/^[Cc]ontent-[Rr]ange: bytes 0-0\/([0-9]+)$/\1/p')
+  PF_SIZE=$(curl -sS --proto '=http,https' --connect-timeout 5 -m 20 -A curl -r 0-0 -o /dev/null -D - "$url" 2>/dev/null | tr -d '\r' | sed -nE 's/^[Cc]ontent-[Rr]ange: bytes 0-0\/([0-9]+)$/\1/p')
   if [ -z "$PF_SIZE" ]; then
     echo "snapshot pre-download: ${m} does not serve byte ranges — skipped"
     return 1
@@ -849,6 +984,28 @@ echo "pre-start snapshot download installed: ${FD_PREFETCH_SCRIPT} (from ${2//,/
 EOF
 }
 
+# fd_render_wait <firedancer wait command>
+# Root shell text that runs "firedancer wait" and says so once a minute while
+# it does. The command prints one line and then nothing until it has a window,
+# which can be hours on a validator with leader slots close together: a
+# terminal that shows nothing for that long looks like a script that has hung.
+# The exit status is the command's own.
+fd_render_wait() {
+  printf '%s &\n' "$1"
+  cat <<'EOF'
+fd_wait_pid=$!
+fd_wait_s=0
+while kill -0 "$fd_wait_pid" 2>/dev/null; do
+  sleep 1; fd_wait_s=$((fd_wait_s + 1))
+  if [ $((fd_wait_s % ${FD_WAIT_SAY_SECONDS:-60})) -eq 0 ] && kill -0 "$fd_wait_pid" 2>/dev/null; then
+    echo "  still waiting for a window, $((fd_wait_s / 60)) min so far. Nothing has been stopped; the restart follows on its own."
+  fi
+done
+wait "$fd_wait_pid"
+echo "Found a window after $((fd_wait_s / 60)) min"
+EOF
+}
+
 # fd_render_restart <line to print when it cannot be started>
 # Root shell text that restarts firedancer.service as a stop, a wait, and a
 # start. A plain "systemctl restart" starts the new binary the moment the old
@@ -862,9 +1019,9 @@ EOF
 # again a few times, since "configure" fails within a second and before
 # anything is downloaded.
 fd_render_restart() {
-  cat <<EOF
-FD_BACK_HINT="$1"
-EOF
+  # %q: the hint names this script and the key file by their paths on the
+  # operator's machine, which are not pattern-checked, and root's shell reads it
+  printf 'FD_BACK_HINT=%q\n' "$1"
   cat <<'EOF'
 fd_cg=$(systemctl show -p ControlGroup --value firedancer 2>/dev/null || true)
 fd_old=""

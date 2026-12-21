@@ -299,6 +299,8 @@ REMOTE_STRICT=":"
 
 # 'exit' waits for the restart window and then stops the validator. sol.service is
 # Restart=always, so systemd brings it straight back on whatever the symlink points at.
+[[ "$MIN_IDLE_TIME" =~ ^[0-9]{1,4}$ ]]        || { log_error "--min-idle-time must be a number of minutes: $MIN_IDLE_TIME"; exit 1; }
+[[ "$MAX_DELINQUENT_STAKE" =~ ^[0-9]{1,3}$ ]] || { log_error "--max-delinquent-stake must be a percentage: $MAX_DELINQUENT_STAKE"; exit 1; }
 EXIT_ARGS="exit --min-idle-time ${MIN_IDLE_TIME} --max-delinquent-stake ${MAX_DELINQUENT_STAKE}"
 $SKIP_SNAPSHOT_CHECK && EXIT_ARGS+=" --skip-new-snapshot-check"
 
@@ -470,6 +472,8 @@ ALREADY_PATCHED=$(probe "grep -q -- '--arb-config' ${VALIDATOR_SH} && echo yes |
 # the running process is actually executing — for a migration that is still the Jito
 # build, not the Hexis one we are about to install.
 ORIG_EXEC=$(probe "grep -m1 -E '^[[:space:]]*exec[[:space:]]' ${VALIDATOR_SH} | awk '{print \$2}'")
+# Read from a file on the host and used in a command there
+[[ "$ORIG_EXEC" =~ ^[A-Za-z0-9._/+-]+$ ]] || ORIG_EXEC=""
 if [[ -n "$ORIG_EXEC" && "$ORIG_EXEC" != /* ]]; then
   # A bare name resolves against the PATH that validator.sh itself sets
   ORIG_EXEC=$(probe "p=\$(grep -m1 '^PATH=' ${VALIDATOR_SH} | sed 's/^PATH=//'); PATH=\"\${p:-\$PATH}\" command -v ${ORIG_EXEC} || true")
@@ -517,6 +521,8 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "promote" ]]; then
   ACTIVE=$(probe "readlink ${HEXIS_DIR}/agave-validator 2>/dev/null | sed -e 's|^releases/||' -e 's|/agave-validator\$||'")
+  # A link the validator user sets: a release name, or it is not used
+  [[ "$ACTIVE" =~ $RE_RELEASE_TAG ]] || ACTIVE=""
   STAGED=$(probe "ls -1 ${HEXIS_DIR}/releases 2>/dev/null")
 
   if [[ -z "$STAGED" ]]; then
@@ -612,6 +618,8 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 RELEASE_NAME="${HEXIS_TAG}"
 ACTIVE_RELEASE=$(probe "readlink ${HEXIS_DIR}/agave-validator 2>/dev/null | sed -e 's|^releases/||' -e 's|/agave-validator\$||'")
+# A link the validator user sets: a release name, or it is not used
+[[ "$ACTIVE_RELEASE" =~ $RE_RELEASE_TAG ]] || ACTIVE_RELEASE=""
 OLD_VERSION=""
 if [[ "$HEXIS_INSTALLED" == "yes" ]]; then
   OLD_VERSION=$(probe "${HEXIS_DIR}/agave-validator --version 2>/dev/null | awk '{print \$2}'")
@@ -649,7 +657,17 @@ else
     exit 1
   fi
   # Named by tag when we have one, otherwise by what the binary reports
+  # The version is the second word of "agave-validator 4.2.2 (src:...)"
+  [[ "$NEW_VERSION" == *" "* ]] && NEW_VERSION=$(awk '{print $2}' <<<"$NEW_VERSION")
   RELEASE_NAME="${RELEASE_NAME:-$NEW_VERSION}"
+  # Without a tag the directory is named by what the binary says of itself,
+  # and that goes into commands run on the host: a plain version, or nothing is installed
+  if [[ ! "$RELEASE_NAME" =~ $RE_RELEASE_TAG ]]; then
+    remote "rm -f ${HEXIS_DIR}/agave-validator.incoming" || true
+    log_error "The uploaded binary reports a version that cannot name a release directory: ${NEW_VERSION}"
+    log_error "Pass --hexis-tag <name> to name it yourself. Nothing has been changed"
+    exit 1
+  fi
   log_info "Staging: ${RELEASE_NAME} (${NEW_VERSION})"
 
   if [[ "$RELEASE_NAME" == "$ACTIVE_RELEASE" && "$MODE" == "upgrade" ]] && ! $STAGE_ONLY; then
@@ -728,6 +746,7 @@ elif [[ "$MODE" == "migrate" ]]; then
     [[ -z "$HEXIS_SIGNER" ]] && echo "[DRY RUN] generate arb signer at ${SIGNER_PATH}"
   else
     KEYGEN=$(keygen_path)
+    [[ "$KEYGEN" =~ $RE_PATH ]] || KEYGEN=""
     if [[ -z "$KEYGEN" && -z "$HEXIS_SIGNER" ]]; then
       log_error "No solana-keygen on ${SOL_HOST} — pass --hexis-signer"
       exit 1
@@ -926,13 +945,15 @@ elif $FIX_METRICS; then
 set -e
 VALIDATOR_SH="${VALIDATOR_SH}"
 LINE='export SOLANA_METRICS_CONFIG="${METRICS_CONFIG}"'
+# Handed to awk through the environment, not as an argument: the string holds
+# a password, and arguments show in the host's process list.
 
 # After the PATH line if there is one, otherwise straight after the shebang
 if grep -q '^PATH=' "\$VALIDATOR_SH"; then
-  awk -v line="\$LINE" '{ print } /^PATH=/ && !done { print line; done=1 }' \
+  LINE="\$LINE" awk '{ print } /^PATH=/ && !done { print ENVIRON["LINE"]; done=1 }' \
     "\$VALIDATOR_SH" > "\$VALIDATOR_SH.ascend-new"
 else
-  awk -v line="\$LINE" 'NR==1 { print; print line; next } { print }' \
+  LINE="\$LINE" awk 'NR==1 { print; print ENVIRON["LINE"]; next } { print }' \
     "\$VALIDATOR_SH" > "\$VALIDATOR_SH.ascend-new"
 fi
 
