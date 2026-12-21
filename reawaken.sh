@@ -1260,7 +1260,8 @@ if [[ "$MODE" == "rollback" ]]; then
   WAIT_STEP=""
   if [[ "$(fact fd_active)" == "active" ]] && ! $NOW; then
     log_info "Waiting for a window with no leader slot within ${MIN_IDLE_TIME} minutes"
-    WAIT_STEP="${FD_BIN} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))"
+    log_info "  Firedancer says nothing while it waits. A leader slot due sooner than that is let through first."
+    WAIT_STEP=$(fd_render_wait "${FD_BIN} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))")
   fi
 
   root_script <<SCRIPT
@@ -1381,7 +1382,9 @@ fd_restart_onto() {
 
   if [[ "$(fact fd_active)" == "active" ]] && ! $NOW; then
     log_info "Waiting for a window with no leader slot within ${MIN_IDLE_TIME} minutes"
-    wait_step="test -x ${wait_bin} && ${wait_bin} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))"
+    log_info "  Firedancer says nothing while it waits. A leader slot due sooner than that is let through first."
+    wait_step="test -x ${wait_bin}
+$(fd_render_wait "${wait_bin} wait --config ${FD_CONFIG} --min-idle-seconds $((MIN_IDLE_TIME * 60))")"
   fi
   local log_path
   log_path=$(fd_toml_get "$(probe "cat ${FD_CONFIG}")" "path")

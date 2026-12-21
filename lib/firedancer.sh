@@ -984,6 +984,28 @@ echo "pre-start snapshot download installed: ${FD_PREFETCH_SCRIPT} (from ${2//,/
 EOF
 }
 
+# fd_render_wait <firedancer wait command>
+# Root shell text that runs "firedancer wait" and says so once a minute while
+# it does. The command prints one line and then nothing until it has a window,
+# which can be hours on a validator with leader slots close together: a
+# terminal that shows nothing for that long looks like a script that has hung.
+# The exit status is the command's own.
+fd_render_wait() {
+  printf '%s &\n' "$1"
+  cat <<'EOF'
+fd_wait_pid=$!
+fd_wait_s=0
+while kill -0 "$fd_wait_pid" 2>/dev/null; do
+  sleep 1; fd_wait_s=$((fd_wait_s + 1))
+  if [ $((fd_wait_s % ${FD_WAIT_SAY_SECONDS:-60})) -eq 0 ] && kill -0 "$fd_wait_pid" 2>/dev/null; then
+    echo "  still waiting for a window, $((fd_wait_s / 60)) min so far. Nothing has been stopped; the restart follows on its own."
+  fi
+done
+wait "$fd_wait_pid"
+echo "Found a window after $((fd_wait_s / 60)) min"
+EOF
+}
+
 # fd_render_restart <line to print when it cannot be started>
 # Root shell text that restarts firedancer.service as a stop, a wait, and a
 # start. A plain "systemctl restart" starts the new binary the moment the old

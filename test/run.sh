@@ -842,6 +842,17 @@ group "clients and security model"
   STUB_LOG="$WORK/unasked.ssh" SUDO_PASS='s3cret-pass' sudo_run unasked "echo 'echo hi' | root_script; echo status=\$?"
   assert_contains "$(cat "$WORK/unasked.out")" "status=1"
   assert_file_missing "$WORK/unasked.ssh"
+
+  it "a connection that ends under a root script is told apart from the script failing"
+  sudo_run dropped "admin_root_exec() { cat >/dev/null; return 255; }; echo 'echo hi' | root_script; echo status=\$?"
+  assert_contains "$(cat "$WORK/dropped.out")" "The connection to monarch@1.2.3.4 ended before the steps running there reported back"
+  assert_contains "$(cat "$WORK/dropped.out")" "./system.sh --host 1.2.3.4"
+  assert_contains "$(cat "$WORK/dropped.out")" "status=255"
+
+  it "and a script that fails keeps its own status, with nothing said about the connection"
+  sudo_run failed "admin_root_exec() { cat >/dev/null; return 3; }; echo 'echo hi' | root_script; echo status=\$?"
+  assert_contains "$(cat "$WORK/failed.out")" "status=3"
+  assert_not_contains "$(cat "$WORK/failed.out")" "connection"
 fi
 
 # === Hexis credentials ======================================================
@@ -1983,6 +1994,25 @@ exec agave-validator \
   assert_file_missing "$pf_script"
   rm -rf "$pf_dir"
 
+  # The wait for a window, run for real with a short command in place of "firedancer wait"
+  fd_wait() {
+    ( set -e; eval "$(fd_render_wait "$1")"; echo "went on" ) 2>&1
+    echo "--- rc=$?"
+  }
+  fdw_out="$(FD_WAIT_SAY_SECONDS=1 fd_wait "sleep 2")"
+  it "a wait for a window says it is still waiting, so a silent terminal is not taken for a hang"
+  assert_contains "$fdw_out" "still waiting for a window, 0 min so far. Nothing has been stopped"
+
+  it "and what follows the wait runs once it has a window"
+  assert_order "$fdw_out" "Found a window after 0 min" "went on"
+  assert_contains "$fdw_out" "--- rc=0"
+
+  fdw_out="$(fd_wait "exit 3")"
+  it "a wait that finds no window stops there with its own exit status"
+  assert_not_contains "$fdw_out" "went on"
+  assert_not_contains "$fdw_out" "Found a window"
+  assert_contains "$fdw_out" "--- rc=3"
+
   # The restart, run with systemctl replaced: START_FAILS is how many starts fail first
   fd_restart() {
     (
@@ -2552,6 +2582,9 @@ group "reawaken.sh"
 
   it "upgrade never touches the Agave unit"
   assert_not_contains "$out" "systemctl stop sol"
+
+  it "every connection sends keepalives, so one dropped for being idle during the wait ends instead of hanging"
+  assert_contains "$(SSH_HOST=1.2.3.4 SSH_KEY=$WORK/key SOL_USER=sol ADMIN_USER=monarch; remote_init; echo "${SSH_OPTS[*]}")" "-o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 
   it "upgrade --now skips the wait"
   assert_not_contains "$(STUB_RESPONSES=$WORK/fd-up.responses reawaken "${up[@]}" --fd-tag v2+concorde.1 --now)" "wait --min-idle-seconds"

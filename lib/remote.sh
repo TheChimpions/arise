@@ -63,6 +63,9 @@ remote_init() {
   if [[ -n "${HOST_KEY_FP:-}" ]]; then
     pin_host_key "$SSH_HOST" "$HOST_KEY_FP" || exit 1
   fi
+  # ServerAlive: a wait for a restart window sends nothing for as long as it
+  # takes. A connection that a firewall drops for being idle leaves ssh waiting
+  # on this side for good, while the host carries on and restarts.
   SSH_OPTS=()
   # A host whose key was pinned, here or by the script that ran this one, is
   # reached with that key and no other.
@@ -73,6 +76,8 @@ remote_init() {
   SSH_OPTS+=(
     -o "StrictHostKeyChecking=${host_key_check}"
     -o ConnectTimeout=10
+    -o ServerAliveInterval=15
+    -o ServerAliveCountMax=4
     -o IdentitiesOnly=yes
     -o PasswordAuthentication=no
     -o KbdInteractiveAuthentication=no
@@ -345,7 +350,15 @@ root_script() {
     cat
     return
   fi
-  wrap_script | admin_root_exec "bash -s"
+  local rc=0
+  wrap_script | admin_root_exec "bash -s" || rc=$?
+  # 255 is ssh's own: the connection ended, not the script. The script was
+  # sent whole before it began, so the host runs it to its end regardless.
+  if [[ "$rc" -eq 255 ]]; then
+    log_error "The connection to ${ADMIN_HOST} ended before the steps running there reported back."
+    log_error "  They carry on without it. See where the host is before running anything again:  ${ARISE_CMD:-./system.sh} --host ${SSH_HOST}"
+  fi
+  return "$rc"
 }
 
 # admin_root_exec <remote-command> — run a command as root through the admin
