@@ -391,8 +391,8 @@ group "clients and security model"
 
   # The lines that decide whether sshd_config needs the Include at its top, run on scratch files
   sshd_dir="$(mktemp -d)"
-  first_directive="$(printf '%s\n' "$out" | grep -m1 '^FIRST_DIRECTIVE=')"
-  include_test="$(printf '%s\n' "$out" | grep -m1 "^if ! grep -Eqi .*Include.*FIRST_DIRECTIVE")"
+  first_directive="$(grep -m1 '^FIRST_DIRECTIVE=' <<<"$out")"
+  include_test="$(grep -m1 "^if ! grep -Eqi .*Include.*FIRST_DIRECTIVE" <<<"$out")"
   # shellcheck disable=SC2034  # MAIN is read by the eval'd lines
   needs_include() { ( MAIN="$1"; eval "$first_directive"; eval "${include_test} echo needed; else echo fine; fi" ); }
   printf '%s\n' '# comment' 'PermitRootLogin yes' 'PasswordAuthentication yes' '' 'Include /etc/ssh/sshd_config.d/*.conf' > "$sshd_dir/provider"
