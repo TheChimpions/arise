@@ -42,6 +42,8 @@ What a change needs to keep true:
 - **The stock macOS bash (3.2) runs every script.**
 - **No credential in the repository**, in a test or in a fixture.
 
+A change you send is offered under the [Apache License 2.0](LICENSE), the license of the rest of the repository.
+
 A new script gets a Solo Leveling name whose meaning matches what it does, like the ones
 here.
 
