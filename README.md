@@ -48,7 +48,7 @@ The examples below say `./system.sh`; with Homebrew, read `arise`. Verifying a d
 
 ## Quick start
 
-You need, on your machine: the scripts (above), an SSH key the server accepts, and your `staked_identity.json` (with its vote account already created). On the server: Ubuntu 24.04 or compatible, NVMe drives for the ledger and accounts, and a login with root or sudo (usually `root` on a new server).
+You need, on your machine: the scripts (above), an SSH key the server accepts, and your `staked_identity.json` (with its vote account already created). On the server: Ubuntu 24.04 or 26.04, NVMe drives for the ledger and accounts, and a login with root or sudo (usually `root` on a new server).
 
 **A new server**
 
@@ -200,4 +200,4 @@ Bug reports and changes: [CONTRIBUTING.md](CONTRIBUTING.md). Security problems: 
 
 ## License
 
-[MIT](LICENSE) — experimental, use at your own risk.
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Experimental: use at your own risk.

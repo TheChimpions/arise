@@ -10,7 +10,7 @@ class Arise < Formula
   homepage "https://github.com/TheChimpions/arise"
   url "https://github.com/TheChimpions/arise/releases/download/v1.1.0/arise-1.1.0.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-  license "MIT"
+  license "Apache-2.0"
   head "https://github.com/TheChimpions/arise.git", branch: "main"
 
   def install
@@ -22,7 +22,7 @@ class Arise < Formula
     (bin/"arise").write_env_script libexec/"system.sh",
       ARISE_CMD:      "arise",
       HEXIS_ENV_FILE: "${HEXIS_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/arise/hexis.env}"
-    doc.install "README.md", "SECURITY.md", "LICENSE", "docs"
+    doc.install "README.md", "SECURITY.md", "LICENSE", "NOTICE", "docs"
   end
 
   test do

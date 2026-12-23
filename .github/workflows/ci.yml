@@ -65,7 +65,7 @@ jobs:
           git archive --format=tar.gz --prefix=arise-test/ -o /tmp/arise-test.tar.gz HEAD
           mkdir /tmp/unpacked && tar xzf /tmp/arise-test.tar.gz -C /tmp/unpacked
           cd / && /tmp/unpacked/arise-test/system.sh -h | grep -q "Usage:"
-          for f in arise.sh ascend.sh exchange.sh reawaken.sh lib/remote.sh LICENSE SECURITY.md; do
+          for f in arise.sh ascend.sh exchange.sh reawaken.sh lib/remote.sh LICENSE NOTICE SECURITY.md; do
             test -f "/tmp/unpacked/arise-test/$f"
           done
 

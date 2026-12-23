@@ -11,8 +11,12 @@ client, a public release), has its own page: [yuca.md](yuca.md). The other two:
   It needs nothing from Hexis, and runs on any cluster. The project publishes source only, so
   you build the binary yourself: see [Vanilla Firedancer](#vanilla-firedancer).
 
-A fourth, **FireBAM**, is Jito's Firedancer with BAM. It is set up the way vanilla Firedancer
-is, from a binary you build: see [FireBAM](#firebam).
+A fourth, **FireBAM**, is Jito's Firedancer with BAM. It is built on the server from Jito's
+source at a release tag: see [FireBAM](#firebam).
+
+You run all of this through `./system.sh`, which picks the command from what the host runs:
+see [system.md](system.md). The `reawaken.sh` and `arise.sh` commands on this page are what
+it runs, shown for when you need a flag it does not ask about.
 
 **The validator user is as good as root on a Firedancer host.** Firedancer starts as root,
 and `firedancer.service` runs the binary and the config in `/home/sol/firedancer`, which
